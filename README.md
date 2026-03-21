@@ -1,0 +1,112 @@
+# BALLS - Background Anime List Logging System
+
+A lightweight Go daemon that watches [mpv](https://mpv.io/) via its IPC socket and automatically updates your [AniList](https://anilist.co/) progress when you reach **85%** of an episode.
+
+---
+
+## How it works
+
+1. **Connect** – BALLS dials mpv's IPC socket (Named Pipe on Windows, Unix socket on Linux/macOS) and retries every 5 s if mpv isn't open yet.
+2. **Observe** – It subscribes to `filename` and `percent-pos` property events.
+3. **Parse** – When a new file loads, [anitogo](https://github.com/nssteinbrenner/anitogo) extracts the anime title and episode number natively in microseconds.
+4. **Resolve** – `chibi search "<title>"` is called in the background to obtain the AniList ID.
+5. **Trigger** – At 85% playback, `chibi update <ID> --progress <Episode>` fires once and locks, preventing duplicate updates even if the user seeks back.
+
+---
+
+## Prerequisites
+
+| Tool | Purpose |
+|------|---------|
+| [mpv](https://mpv.io/) | Media player (requires `input-ipc-server` configured) |
+| [chibi](https://github.com/CosmicPredator/chibi-cli) | AniList CLI — must be authenticated |
+| Go ≥ 1.21 | Only needed to build from source |
+
+### mpv IPC setup
+
+Add to your `mpv.conf`:
+
+```ini
+# Windows
+input-ipc-server=\\.\pipe\mpvsocket
+
+# Linux / macOS
+input-ipc-server=/tmp/mpvsocket
+```
+
+---
+
+## Installation
+
+```sh
+git clone https://github.com/TheInternetUse7/balls
+cd balls
+# For Windows (CMD):
+copy balls.exe %LOCALAPPDATA%\Microsoft\WindowsApps\
+
+# For Windows (PowerShell):
+copy balls.exe $env:LOCALAPPDATA\Microsoft\WindowsApps\
+
+# Or the recommended Go way (Universal):
+go install ./cmd/balls
+```
+
+---
+
+## Usage
+
+```
+balls start              Start the background watcher loop
+balls status             Show current tracking state
+balls test <filename>    Dry-run: parse + search without updating AniList
+```
+
+### Example
+
+```sh
+# Verify your setup with a test filename before running the daemon:
+balls test "High School DxD - S03E05 (BD 1080p H.264 FLAC) [Dual Audio] [IK].mkv"
+
+# Output:
+# [balls test] Title   : High School DxD
+# [balls test] Season  : 03
+# [balls test] Episode : 05
+# [balls test] DB path : %APPDATA%\balls\relations.json
+# [balls test] Resolving (3-tier pipeline)...
+# [balls/resolver] ✓ Matched via Active List → High School DxD BorN (20745)
+# [balls test] AniList ID: 20745
+# [balls test] Title     : High School DxD BorN
+# [balls test] Source    : active_list
+# [balls test] Dry-run complete — AniList NOT updated.
+
+# Start the daemon (keep this terminal open, or use a process manager):
+balls start
+```
+
+---
+
+## Project structure
+
+```
+balls/
+├── cmd/balls/main.go        CLI entry point & event loop
+├── pkg/
+│   ├── ipc/mpv.go           mpv IPC connection & streaming
+│   ├── parser/anitomy.go    Filename → title + episode (anitogo)
+│   ├── tracker/chibi.go     chibi search & update wrappers
+│   └── state/session.go     Thread-safe per-file session state
+├── go.mod / go.sum
+└── README.md
+```
+
+---
+
+## Edge cases handled
+
+| Scenario | Behaviour |
+|----------|-----------|
+| mpv not open at startup | Retries connection every 5 s |
+| mpv closes mid-session | Detects EOF, clears state, waits for mpv to reopen |
+| File has no episode number (movie) | Logs "no episode detected", skips tracking |
+| Chibi search returns nothing | Logs error, skips update attempts for this file |
+| User scrubs back past 85% | `IsUpdated` flag prevents duplicate updates |
