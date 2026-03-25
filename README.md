@@ -9,7 +9,7 @@ A lightweight Go daemon that watches [mpv](https://mpv.io/) via its IPC socket a
 1. **Connect** – BALLS dials mpv's IPC socket (Named Pipe on Windows, Unix socket on Linux/macOS) and retries every 5 s if mpv isn't open yet.
 2. **Observe** – It subscribes to `filename` and `percent-pos` property events.
 3. **Parse** – When a new file loads, [anitogo](https://github.com/nssteinbrenner/anitogo) extracts the anime title and episode number natively in microseconds.
-4. **Resolve** – `chibi search "<title>"` is called in the background to obtain the AniList ID.
+4. **Resolve** – Chibi's JSON commands (`search -j`, `list -j`, and `info -j`) are called in the background to obtain the AniList ID.
 5. **Trigger** – At the configured threshold (default 85% playback), `chibi update <ID> --progress <Episode>` fires once and locks, preventing duplicate updates even if the user seeks back.
 
 ---
@@ -96,7 +96,7 @@ balls/
 ├── pkg/
 │   ├── ipc/mpv.go           mpv IPC connection & streaming
 │   ├── parser/anitomy.go    Filename → title + episode (anitogo)
-│   ├── tracker/chibi.go     chibi search & update wrappers
+│   ├── tracker/chibi.go     chibi JSON search/info/list/update wrappers
 │   └── state/session.go     Thread-safe per-file session state
 ├── go.mod / go.sum
 └── README.md

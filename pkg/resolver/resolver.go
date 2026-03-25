@@ -81,7 +81,7 @@ func matchActiveList(meta *parser.EpisodeMeta) (*Result, error) {
 	// First pass: look for a fuzzy title match.
 	var candidates []tracker.ListEntry
 	for _, e := range entries {
-		if FuzzyContains(e.Title, meta.AnimeTitle) {
+		if matchesAnyTitle(e.Titles, meta.AnimeTitle) {
 			candidates = append(candidates, e)
 		}
 	}
@@ -100,15 +100,35 @@ func matchActiveList(meta *parser.EpisodeMeta) (*Result, error) {
 	// Prefer the entry whose normalised title is closest by length to the
 	// parsed query (exact prefix matches rank higher than generic substring).
 	best := candidates[0]
-	bestScore := titleScore(parsedNorm, Normalize(best.Title))
+	bestScore := bestTitleScore(parsedNorm, best.Titles)
 	for _, c := range candidates[1:] {
-		s := titleScore(parsedNorm, Normalize(c.Title))
+		s := bestTitleScore(parsedNorm, c.Titles)
 		if s > bestScore {
 			best = c
 			bestScore = s
 		}
 	}
 	return &Result{AniListID: best.ID, Title: best.Title, Source: "active_list"}, nil
+}
+
+func matchesAnyTitle(titles tracker.Titles, query string) bool {
+	for _, title := range titles.All() {
+		if FuzzyContains(title, query) {
+			return true
+		}
+	}
+	return false
+}
+
+func bestTitleScore(parsedNorm string, titles tracker.Titles) int {
+	best := 0
+	for _, title := range titles.All() {
+		s := titleScore(parsedNorm, Normalize(title))
+		if s > best {
+			best = s
+		}
+	}
+	return best
 }
 
 // titleScore produces a rough relevance score: longer shared prefix is better,
@@ -147,36 +167,60 @@ func matchGlobalSearch(meta *parser.EpisodeMeta) (*Result, error) {
 		return nil, fmt.Errorf("chibi search returned no results for %q", meta.AnimeTitle)
 	}
 
+	type candidate struct {
+		search tracker.SearchResult
+		info   *tracker.InfoResult
+	}
+
+	candidates := make([]candidate, 0, len(results))
+	for _, r := range results {
+		c := candidate{search: r}
+		info, err := tracker.Info(r.ID)
+		if err == nil {
+			c.info = info
+		}
+		candidates = append(candidates, c)
+	}
+
 	// If no season was detected, just return the first TV result (or the very
 	// first result if nothing is TV).
 	if meta.AnimeSeason == "" {
-		for _, r := range results {
-			if strings.EqualFold(r.Format, "Tv") {
-				return &Result{AniListID: r.ID, Title: r.Title, Source: "search"}, nil
+		for _, c := range candidates {
+			if c.info != nil && strings.EqualFold(c.info.Format, "TV") {
+				return searchCandidateResult(c), nil
 			}
 		}
-		r := results[0]
-		return &Result{AniListID: r.ID, Title: r.Title, Source: "search"}, nil
+		return searchCandidateResult(candidates[0]), nil
 	}
 
 	// We have a season number — pick the Nth TV entry.
 	season := strings.TrimLeft(meta.AnimeSeason, "0")
 	tvIndex := 0
-	for _, r := range results {
-		if strings.EqualFold(r.Format, "Tv") {
+	for _, c := range candidates {
+		if c.info != nil && strings.EqualFold(c.info.Format, "TV") {
 			tvIndex++
 			if fmt.Sprint(tvIndex) == season {
-				return &Result{AniListID: r.ID, Title: r.Title, Source: "search"}, nil
+				return searchCandidateResult(c), nil
 			}
 		}
 	}
 
 	// Fallback: just return the first TV result.
-	for _, r := range results {
-		if strings.EqualFold(r.Format, "Tv") {
-			return &Result{AniListID: r.ID, Title: r.Title, Source: "search"}, nil
+	for _, c := range candidates {
+		if c.info != nil && strings.EqualFold(c.info.Format, "TV") {
+			return searchCandidateResult(c), nil
 		}
 	}
-	r := results[0]
-	return &Result{AniListID: r.ID, Title: r.Title, Source: "search"}, nil
+	return searchCandidateResult(candidates[0]), nil
+}
+
+func searchCandidateResult(c struct {
+	search tracker.SearchResult
+	info   *tracker.InfoResult
+}) *Result {
+	title := c.search.Title
+	if c.info != nil && c.info.Title != "" {
+		title = c.info.Title
+	}
+	return &Result{AniListID: c.search.ID, Title: title, Source: "search"}
 }
