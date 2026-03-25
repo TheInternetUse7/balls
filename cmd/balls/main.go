@@ -16,11 +16,11 @@ import (
 
 	"balls/pkg/db"
 	"balls/pkg/ipc"
+	"balls/pkg/outbox"
 	"balls/pkg/parser"
 	"balls/pkg/resolver"
 	"balls/pkg/state"
 	statuspkg "balls/pkg/status"
-	"balls/pkg/tracker"
 )
 
 func main() {
@@ -67,9 +67,15 @@ func runStart(percentThreshold float64) {
 		os.Exit(1)
 	}
 	fmt.Printf("[balls] Relations DB: %s\n", relDB.Path())
+	outboxStore, err := outbox.Load()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[balls] Failed to load outbox store: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("[balls] Outbox   : %s\n", outboxStore.Path())
 
 	session := &state.Session{}
-	runtime, err := newWatcherRuntime(session, percentThreshold)
+	runtime, err := newWatcherRuntime(session, outboxStore, percentThreshold)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[balls] Failed to initialize runtime status: %v\n", err)
 		os.Exit(1)
@@ -79,6 +85,9 @@ func runStart(percentThreshold float64) {
 		fmt.Fprintf(os.Stderr, "[balls] Failed to write initial runtime status: %v\n", err)
 		os.Exit(1)
 	}
+	syncer := newSyncManager(outboxStore, relDB, runtime)
+	defer syncer.Close()
+	syncer.Start()
 
 	waiting := &waitingLogger{}
 	waiting.Enter(time.Now())
@@ -106,7 +115,7 @@ func runStart(percentThreshold float64) {
 			fmt.Printf("[balls/status] Write error: %v\n", err)
 		}
 		fmt.Printf("[balls] Watching mpv events (update threshold: %.1f%%)...\n", percentThreshold)
-		processEvents(client, session, relDB, percentThreshold, runtime)
+		processEvents(client, session, relDB, percentThreshold, runtime, syncer)
 
 		client.Close()
 		session.Reset("", "", "")
@@ -142,7 +151,7 @@ func waitForMPV(runtime *watcherRuntime, waiting *waitingLogger) *ipc.Client {
 }
 
 // processEvents reads from the mpv event channel until it closes.
-func processEvents(client *ipc.Client, session *state.Session, relDB *db.DB, percentThreshold float64, runtime *watcherRuntime) {
+func processEvents(client *ipc.Client, session *state.Session, relDB *db.DB, percentThreshold float64, runtime *watcherRuntime, syncer *syncManager) {
 	events := client.Listen()
 
 	for ev := range events {
@@ -150,7 +159,7 @@ func processEvents(client *ipc.Client, session *state.Session, relDB *db.DB, per
 		case "filename":
 			handleFilenameChange(ev, session, relDB, runtime)
 		case "percent-pos":
-			handlePercentPos(ev, session, percentThreshold, runtime)
+			handlePercentPos(ev, session, percentThreshold, runtime, syncer)
 		}
 	}
 }
@@ -168,7 +177,7 @@ func handleFilenameChange(ev ipc.MPVEvent, session *state.Session, relDB *db.DB,
 	if err != nil {
 		fmt.Printf("[balls] Parser: %v\n", err)
 		session.Reset(filename, "", "")
-		session.MarkSearchFailed(filename)
+		session.MarkTerminalError(filename)
 		if statusErr := runtime.Transition(statuspkg.PhaseError, fmt.Sprintf("Could not parse %q.", filename), err); statusErr != nil {
 			fmt.Printf("[balls/status] Write error: %v\n", statusErr)
 		}
@@ -179,7 +188,7 @@ func handleFilenameChange(ev ipc.MPVEvent, session *state.Session, relDB *db.DB,
 	if meta.AnimeSeason != "" {
 		fmt.Printf("[balls] Season : %s\n", meta.AnimeSeason)
 	}
-	session.Reset(filename, meta.AnimeTitle, meta.EpisodeNumber)
+	session.ResetWithMeta(filename, meta)
 	if err := runtime.Transition(statuspkg.PhaseResolving, fmt.Sprintf("Resolving AniList entry for %q.", meta.AnimeTitle), nil); err != nil {
 		fmt.Printf("[balls/status] Write error: %v\n", err)
 	}
@@ -189,7 +198,15 @@ func handleFilenameChange(ev ipc.MPVEvent, session *state.Session, relDB *db.DB,
 		res, err := resolver.Resolve(m, relDB)
 		if err != nil {
 			fmt.Printf("[balls/resolver] Resolution failed: %v\n", err)
-			if session.MarkSearchFailed(filename) {
+			if isAniListOffline(err) {
+				if session.MarkPendingNetwork(filename) {
+					if statusErr := runtime.Transition(statuspkg.PhaseWatching, fmt.Sprintf("AniList is unreachable. %q will be queued if playback crosses the threshold.", m.AnimeTitle), nil); statusErr != nil {
+						fmt.Printf("[balls/status] Write error: %v\n", statusErr)
+					}
+				}
+				return
+			}
+			if session.MarkTerminalError(filename) {
 				if statusErr := runtime.Transition(statuspkg.PhaseError, fmt.Sprintf("Could not resolve AniList entry for %q.", m.AnimeTitle), err); statusErr != nil {
 					fmt.Printf("[balls/status] Write error: %v\n", statusErr)
 				}
@@ -206,7 +223,7 @@ func handleFilenameChange(ev ipc.MPVEvent, session *state.Session, relDB *db.DB,
 }
 
 // handlePercentPos fires on every seek/tick update from mpv.
-func handlePercentPos(ev ipc.MPVEvent, session *state.Session, percentThreshold float64, runtime *watcherRuntime) {
+func handlePercentPos(ev ipc.MPVEvent, session *state.Session, percentThreshold float64, runtime *watcherRuntime, syncer *syncManager) {
 	pct, ok := ev.Data.(float64)
 	if !ok {
 		return
@@ -215,23 +232,36 @@ func handlePercentPos(ev ipc.MPVEvent, session *state.Session, percentThreshold 
 
 	snap := session.Snapshot()
 
-	if snap.IsUpdated || snap.SearchFailed || snap.AniListID == "" {
+	if snap.DeliveryState == state.DeliveryStateQueued || snap.DeliveryState == state.DeliveryStateUpdated || snap.DeliveryState == state.DeliveryStateTerminalError {
+		return
+	}
+	if pct < percentThreshold {
+		return
+	}
+	if snap.AniListID == "" && snap.DeliveryState != state.DeliveryStatePendingNetwork {
 		return
 	}
 
-	if pct >= percentThreshold {
-		fmt.Printf("[balls] %.1f%% reached (%.1f%%) — updating AniList...\n", percentThreshold, pct)
-		if err := tracker.Update(snap.AniListID, snap.Episode); err != nil {
-			fmt.Printf("[balls/tracker] Update error: %v\n", err)
-			if statusErr := runtime.Transition(statuspkg.PhaseError, fmt.Sprintf("AniList update failed for ID %s.", snap.AniListID), err); statusErr != nil {
-				fmt.Printf("[balls/status] Write error: %v\n", statusErr)
-			}
-			return
+	fmt.Printf("[balls] %.1f%% reached (%.1f%%) — syncing AniList...\n", percentThreshold, pct)
+	queued, err := syncer.HandleThreshold(snap)
+	if err != nil {
+		fmt.Printf("[balls/tracker] Update error: %v\n", err)
+		session.MarkTerminalError(snap.CurrentFile)
+		if statusErr := runtime.Transition(statuspkg.PhaseError, fmt.Sprintf("AniList update failed for %q.", snap.AnimeTitle), err); statusErr != nil {
+			fmt.Printf("[balls/status] Write error: %v\n", statusErr)
 		}
-		session.MarkUpdated()
-		if err := runtime.Transition(statuspkg.PhaseUpdated, fmt.Sprintf("AniList updated for %q.", snap.AnimeTitle), nil); err != nil {
-			fmt.Printf("[balls/status] Write error: %v\n", err)
+		return
+	}
+	if queued {
+		if session.MarkQueued(snap.CurrentFile) {
+			markQueuedStatus(runtime, snap.AnimeTitle)
 		}
+		return
+	}
+
+	session.MarkUpdated()
+	if err := runtime.Transition(statuspkg.PhaseUpdated, fmt.Sprintf("AniList updated for %q.", snap.AnimeTitle), nil); err != nil {
+		fmt.Printf("[balls/status] Write error: %v\n", err)
 	}
 }
 
@@ -304,5 +334,6 @@ Usage:
 Configuration:
   A config.json file will be automatically created next to relations.json on first start.
   Edit config.json to change the playback percentage required to update.
+  Offline sync events are persisted to outbox.json and replayed automatically.
   percent_threshold must be greater than 0 and at most 100.`)
 }

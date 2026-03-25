@@ -7,9 +7,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Titles is the set of AniList titles returned by chibi.
@@ -87,6 +89,8 @@ type infoResponse struct {
 	Format string `json:"format"`
 	Titles Titles `json:"titles"`
 }
+
+const aniListProbeAddress = "graphql.anilist.co:443"
 
 func runChibi(args ...string) ([]byte, []byte, error) {
 	cmd := exec.Command("chibi", args...)
@@ -207,4 +211,14 @@ func Update(anilistID, episode string) error {
 	}
 	fmt.Printf("[balls/tracker] AniList updated — ID: %s  Episode: %s\n", anilistID, episode)
 	return nil
+}
+
+// ProbeAniList performs a small transport-level reachability check against AniList.
+func ProbeAniList(timeout time.Duration) error {
+	dialer := net.Dialer{Timeout: timeout}
+	conn, err := dialer.Dial("tcp", aniListProbeAddress)
+	if err != nil {
+		return fmt.Errorf("probe AniList reachability: %w", err)
+	}
+	return conn.Close()
 }

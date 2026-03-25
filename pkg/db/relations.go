@@ -73,6 +73,9 @@ func (d *DB) Lookup(key string) (Relation, bool) {
 func (d *DB) Put(key string, r Relation) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.Relations == nil {
+		d.Relations = make(map[string]Relation)
+	}
 	d.Relations[key] = r
 	return d.flush()
 }

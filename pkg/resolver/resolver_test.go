@@ -3,6 +3,7 @@ package resolver
 import (
 	"testing"
 
+	"balls/pkg/db"
 	"balls/pkg/parser"
 	"balls/pkg/tracker"
 )
@@ -57,18 +58,46 @@ func TestMatchEligibleEntriesMatchesAlternateTitles(t *testing.T) {
 	}
 }
 
-func TestFindEntryByID(t *testing.T) {
-	entries := []tracker.ListEntry{
-		{ID: "1", Title: "Cowboy Bebop"},
-		{ID: "20", Title: "Naruto"},
+func TestResolveWithEntriesPrefersCacheFirst(t *testing.T) {
+	meta := &parser.EpisodeMeta{AnimeTitle: "Cowboy Bebop"}
+	relDB := &db.DB{
+		Relations: map[string]db.Relation{
+			Normalize("Cowboy Bebop"): {
+				AniListID: "99",
+				Title:     "Cowboy Bebop",
+				Source:    "manual",
+			},
+		},
 	}
 
-	got := findEntryByID(entries, "20")
-	if got == nil {
-		t.Fatal("findEntryByID() = nil, want entry")
+	got, err := ResolveWithEntries(meta, relDB, []tracker.ListEntry{
+		{
+			ID:     "1",
+			Status: "CURRENT",
+			Title:  "Cowboy Bebop",
+			Titles: tracker.Titles{English: "Cowboy Bebop"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ResolveWithEntries() error = %v", err)
 	}
-	if got.Title != "Naruto" {
-		t.Fatalf("Title = %q, want %q", got.Title, "Naruto")
+	if got.AniListID != "99" || got.Source != "cache" {
+		t.Fatalf("ResolveWithEntries() = %+v, want cache relation", got)
+	}
+}
+
+func TestEligibleEntriesFromPreservesStatusPriority(t *testing.T) {
+	got := eligibleEntriesFrom([]tracker.ListEntry{
+		{ID: "3", Status: "PAUSED"},
+		{ID: "2", Status: "PLANNING"},
+		{ID: "1", Status: "CURRENT"},
+		{ID: "4", Status: "COMPLETED"},
+	})
+	if len(got) != 3 {
+		t.Fatalf("len(eligible) = %d, want 3", len(got))
+	}
+	if got[0].ID != "1" || got[1].ID != "2" || got[2].ID != "3" {
+		t.Fatalf("eligibleEntriesFrom() order = %+v, want CURRENT/PLANNING/PAUSED", got)
 	}
 }
 

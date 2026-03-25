@@ -14,7 +14,7 @@ import (
 	"balls/pkg/tracker"
 )
 
-var eligibleStatuses = []string{"watching", "planning", "paused"}
+var eligibleStatuses = []string{"CURRENT", "PLANNING", "PAUSED"}
 
 // Result is the output of a successful resolution.
 type Result struct {
@@ -35,23 +35,29 @@ func cacheKey(meta *parser.EpisodeMeta) string {
 
 // Resolve resolves a parsed episode against cached or eligible list entries.
 func Resolve(meta *parser.EpisodeMeta, relDB *db.DB) (*Result, error) {
-	key := cacheKey(meta)
-	entries, err := eligibleEntries()
+	if res := resolveFromCache(meta, relDB); res != nil {
+		fmt.Printf("[balls/resolver] ✓ Matched via Cache (key=%q)\n", cacheKey(meta))
+		return res, nil
+	}
+
+	entries, err := tracker.List()
 	if err != nil {
 		return nil, err
 	}
+	return ResolveWithEntries(meta, relDB, entries)
+}
 
-	// ── Tier 1: Local Knowledge Base ─────────────────────────────────────
-	if rel, ok := relDB.Lookup(key); ok {
-		if entry := findEntryByID(entries, rel.AniListID); entry != nil && matchesAnyTitle(entry.Titles, meta.AnimeTitle) {
-			fmt.Printf("[balls/resolver] ✓ Matched via Cache (key=%q)\n", key)
-			return &Result{AniListID: entry.ID, Title: entry.Title, Source: "cache"}, nil
-		}
-		fmt.Printf("[balls/resolver] Cache entry %s ignored because it does not match an eligible list entry for %q\n", rel.AniListID, meta.AnimeTitle)
+// ResolveWithEntries resolves a parsed episode using a caller-provided AniList
+// list snapshot.
+func ResolveWithEntries(meta *parser.EpisodeMeta, relDB *db.DB, entries []tracker.ListEntry) (*Result, error) {
+	key := cacheKey(meta)
+
+	if res := resolveFromCache(meta, relDB); res != nil {
+		fmt.Printf("[balls/resolver] ✓ Matched via Cache (key=%q)\n", key)
+		return res, nil
 	}
 
-	// ── Tier 2: Eligible List Context ────────────────────────────────────
-	if res := matchEligibleEntries(meta, entries); res != nil {
+	if res := matchEligibleEntries(meta, eligibleEntriesFrom(entries)); res != nil {
 		fmt.Printf("[balls/resolver] ✓ Matched via Eligible List → %s (%s)\n", res.Title, res.AniListID)
 		_ = relDB.Put(key, db.Relation{
 			AniListID: res.AniListID,
@@ -68,33 +74,35 @@ func Resolve(meta *parser.EpisodeMeta, relDB *db.DB) (*Result, error) {
 // Tier 2 — Eligible List
 // ─────────────────────────────────────────────────────────────────────────────
 
-func eligibleEntries() ([]tracker.ListEntry, error) {
-	var entries []tracker.ListEntry
+func resolveFromCache(meta *parser.EpisodeMeta, relDB *db.DB) *Result {
+	rel, ok := relDB.Lookup(cacheKey(meta))
+	if !ok {
+		return nil
+	}
+	return &Result{
+		AniListID: rel.AniListID,
+		Title:     rel.Title,
+		Source:    "cache",
+	}
+}
+
+func eligibleEntriesFrom(entries []tracker.ListEntry) []tracker.ListEntry {
+	var eligible []tracker.ListEntry
 	seen := make(map[string]struct{})
 
-	for _, status := range eligibleStatuses {
-		group, err := tracker.ListByStatus(status)
-		if err != nil {
-			return nil, err
-		}
-		for _, entry := range group {
+	for _, wanted := range eligibleStatuses {
+		for _, entry := range entries {
+			if !strings.EqualFold(strings.TrimSpace(entry.Status), wanted) {
+				continue
+			}
 			if _, ok := seen[entry.ID]; ok {
 				continue
 			}
 			seen[entry.ID] = struct{}{}
-			entries = append(entries, entry)
+			eligible = append(eligible, entry)
 		}
 	}
-	return entries, nil
-}
-
-func findEntryByID(entries []tracker.ListEntry, id string) *tracker.ListEntry {
-	for i := range entries {
-		if entries[i].ID == id {
-			return &entries[i]
-		}
-	}
-	return nil
+	return eligible
 }
 
 func matchEligibleEntries(meta *parser.EpisodeMeta, entries []tracker.ListEntry) *Result {
