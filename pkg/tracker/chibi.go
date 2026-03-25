@@ -172,7 +172,17 @@ func Search(query string) ([]SearchResult, error) {
 
 // List runs `chibi list -j` and returns the user's current anime list.
 func List() ([]ListEntry, error) {
-	stdout, stderr, err := runChibi("list", "-j")
+	return ListByStatus("")
+}
+
+// ListByStatus runs `chibi list -j` with an optional AniList status filter.
+func ListByStatus(status string) ([]ListEntry, error) {
+	args := []string{"list", "-j"}
+	if strings.TrimSpace(status) != "" {
+		args = append(args, "--status", status)
+	}
+
+	stdout, stderr, err := runChibi(args...)
 	if err != nil {
 		return nil, formatChibiError("chibi list failed", stdout, stderr, err)
 	}

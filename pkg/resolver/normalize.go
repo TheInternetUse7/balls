@@ -1,4 +1,5 @@
-// Package resolver implements the multi-tiered anime identification pipeline.
+// Package resolver implements title normalization and matching helpers for the
+// AniList resolver.
 package resolver
 
 import (
@@ -35,12 +36,27 @@ func Normalize(s string) string {
 func FuzzyContains(a, b string) bool {
 	na := Normalize(a)
 	nb := Normalize(b)
+	if na == "" || nb == "" {
+		return false
+	}
 	if na == nb {
 		return true
 	}
 	// Ensure we always search within the longer string.
+	longer := nb
+	shorter := na
 	if len(na) > len(nb) {
-		return strings.Contains(na, nb)
+		longer = na
+		shorter = nb
 	}
-	return strings.Contains(nb, na)
+	if len(shorter) < 4 {
+		return false
+	}
+	if strings.HasPrefix(longer, shorter+" ") {
+		return true
+	}
+	if strings.HasSuffix(longer, " "+shorter) {
+		return true
+	}
+	return strings.Contains(longer, " "+shorter+" ")
 }

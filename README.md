@@ -9,7 +9,7 @@ A lightweight Go daemon that watches [mpv](https://mpv.io/) via its IPC socket a
 1. **Connect** – BALLS dials mpv's IPC socket (Named Pipe on Windows, Unix socket on Linux/macOS) and retries every 5 s if mpv isn't open yet.
 2. **Observe** – It subscribes to `filename` and `percent-pos` property events.
 3. **Parse** – When a new file loads, [anitogo](https://github.com/nssteinbrenner/anitogo) extracts the anime title and episode number natively in microseconds.
-4. **Resolve** – Chibi's JSON commands (`search -j`, `list -j`, and `info -j`) are called in the background to obtain the AniList ID.
+4. **Resolve** – BALLS checks your AniList entries already present in Chibi list JSON, strictly in this order: `watching`, `planning`, then `paused`.
 5. **Trigger** – At the configured threshold (default 85% playback), `chibi update <ID> --progress <Episode>` fires once and locks, preventing duplicate updates even if the user seeks back.
 
 ---
@@ -75,8 +75,8 @@ balls test "High School DxD - S03E05 (BD 1080p H.264 FLAC) [Dual Audio] [IK].mkv
 # [balls test] Season  : 03
 # [balls test] Episode : 05
 # [balls test] DB path : %APPDATA%\balls\relations.json
-# [balls test] Resolving (3-tier pipeline)...
-# [balls/resolver] ✓ Matched via Active List → High School DxD BorN (20745)
+# [balls test] Resolving against eligible AniList entries...
+# [balls/resolver] ✓ Matched via Eligible List → High School DxD BorN (20745)
 # [balls test] AniList ID: 20745
 # [balls test] Title     : High School DxD BorN
 # [balls test] Source    : active_list
@@ -111,5 +111,5 @@ balls/
 | mpv not open at startup | Retries connection every 5 s |
 | mpv closes mid-session | Detects EOF, clears state, waits for mpv to reopen |
 | File has no episode number (movie) | Logs "no episode detected", skips tracking |
-| Chibi search returns nothing | Logs error, skips update attempts for this file |
+| Anime is not in watching/planning/paused | Logs error, skips update attempts for this file |
 | User scrubs back past the threshold | `IsUpdated` flag prevents duplicate updates |

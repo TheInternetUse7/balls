@@ -170,7 +170,7 @@ func runStatus() {
 }
 
 // runTest is a dry-run that parses the filename and runs the full resolution
-// pipeline without touching AniList.
+// flow without touching AniList.
 func runTest(filename string) {
 	fmt.Printf("[balls test] Filename: %s\n", filename)
 
@@ -193,7 +193,7 @@ func runTest(filename string) {
 	}
 	fmt.Printf("[balls test] DB path : %s\n", relDB.Path())
 
-	fmt.Println("[balls test] Resolving (3-tier pipeline)...")
+	fmt.Println("[balls test] Resolving against eligible AniList entries...")
 	res, err := resolver.Resolve(meta, relDB)
 	if err != nil {
 		fmt.Printf("[balls test] Resolution error: %v\n", err)
