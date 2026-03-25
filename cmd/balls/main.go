@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"os"
 
+	"balls/pkg/config"
+
 	"balls/pkg/db"
 	"balls/pkg/ipc"
 	"balls/pkg/parser"
@@ -27,7 +29,12 @@ func main() {
 
 	switch os.Args[1] {
 	case "start":
-		runStart()
+		cfg, err := config.Load()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Failed to load config: %v\n", err)
+			os.Exit(1)
+		}
+		runStart(cfg.PercentThreshold)
 	case "status":
 		runStatus()
 	case "test":
@@ -49,7 +56,7 @@ func main() {
 
 // runStart is the main watcher loop. It connects to mpv, observes properties,
 // and processes incoming events until the process is killed.
-func runStart() {
+func runStart(percentThreshold float64) {
 	fmt.Println("[balls] Starting watcher — waiting for mpv...")
 
 	relDB, err := db.Load()
@@ -74,8 +81,8 @@ func runStart() {
 			continue
 		}
 
-		fmt.Println("[balls] Watching mpv events...")
-		processEvents(client, session, relDB)
+		fmt.Printf("[balls] Watching mpv events (update threshold: %.1f%%)...\n", percentThreshold)
+		processEvents(client, session, relDB, percentThreshold)
 
 		client.Close()
 		fmt.Println("[balls] mpv disconnected. Waiting for it to reopen...")
@@ -83,7 +90,7 @@ func runStart() {
 }
 
 // processEvents reads from the mpv event channel until it closes.
-func processEvents(client *ipc.Client, session *state.Session, relDB *db.DB) {
+func processEvents(client *ipc.Client, session *state.Session, relDB *db.DB, percentThreshold float64) {
 	events := client.Listen()
 
 	for ev := range events {
@@ -91,7 +98,7 @@ func processEvents(client *ipc.Client, session *state.Session, relDB *db.DB) {
 		case "filename":
 			handleFilenameChange(ev, session, relDB)
 		case "percent-pos":
-			handlePercentPos(ev, session)
+			handlePercentPos(ev, session, percentThreshold)
 		}
 	}
 }
@@ -133,7 +140,7 @@ func handleFilenameChange(ev ipc.MPVEvent, session *state.Session, relDB *db.DB)
 }
 
 // handlePercentPos fires on every seek/tick update from mpv.
-func handlePercentPos(ev ipc.MPVEvent, session *state.Session) {
+func handlePercentPos(ev ipc.MPVEvent, session *state.Session, percentThreshold float64) {
 	pct, ok := ev.Data.(float64)
 	if !ok {
 		return
@@ -145,8 +152,8 @@ func handlePercentPos(ev ipc.MPVEvent, session *state.Session) {
 		return
 	}
 
-	if pct >= 85.0 {
-		fmt.Printf("[balls] 85%% reached (%.1f%%) — updating AniList...\n", pct)
+	if pct >= percentThreshold {
+		fmt.Printf("[balls] %.1f%% reached (%.1f%%) — updating AniList...\n", percentThreshold, pct)
 		if err := tracker.Update(snap.AniListID, snap.Episode); err != nil {
 			fmt.Printf("[balls/tracker] Update error: %v\n", err)
 			return
@@ -205,5 +212,10 @@ func printUsage() {
 Usage:
   balls start              Start the background watcher loop
   balls status             Show the currently tracked anime and progress
-  balls test <filename>    Dry-run: parse filename and resolve AniList ID`)
+  balls test <filename>    Dry-run: parse filename and resolve AniList ID
+
+Configuration:
+  A config.json file will be automatically created next to relations.json on first start.
+  Edit config.json to change the playback percentage required to update.
+  percent_threshold must be greater than 0 and at most 100.`)
 }

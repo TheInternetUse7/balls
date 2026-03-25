@@ -1,5 +1,6 @@
 // Package state manages the watcher's runtime state for the currently playing
-// file so that the 85% trigger fires exactly once per episode per session.
+// file so that the configured playback trigger fires exactly once per episode
+// per session.
 package state
 
 import "sync"
@@ -12,7 +13,7 @@ type Session struct {
 	AniListID   string
 	Episode     string
 	// IsUpdated is true once the AniList update has been sent for this file,
-	// preventing duplicate updates if the user seeks back past 85%.
+	// preventing duplicate updates if the user seeks back past the threshold.
 	IsUpdated bool
 	// SearchFailed is true when chibi couldn't resolve this file, so we don't
 	// spam the subprocess on every percent-pos tick.

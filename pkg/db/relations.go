@@ -12,8 +12,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
+
+	"balls/pkg/config"
 )
 
 // Relation is one cached resolution.
@@ -33,7 +34,7 @@ type DB struct {
 
 // Load reads (or creates) the relations database from the standard config dir.
 func Load() (*DB, error) {
-	dir, err := configDir()
+	dir, err := config.Dir()
 	if err != nil {
 		return nil, err
 	}
@@ -86,32 +87,4 @@ func (d *DB) flush() error {
 		return err
 	}
 	return os.WriteFile(d.path, data, 0o644)
-}
-
-// configDir returns the platform-appropriate configuration directory for BALLS.
-func configDir() (string, error) {
-	switch runtime.GOOS {
-	case "windows":
-		base := os.Getenv("APPDATA")
-		if base == "" {
-			return "", fmt.Errorf("%%APPDATA%% is not set")
-		}
-		return filepath.Join(base, "balls"), nil
-	case "darwin":
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		return filepath.Join(home, "Library", "Application Support", "balls"), nil
-	default: // linux / bsd
-		base := os.Getenv("XDG_CONFIG_HOME")
-		if base == "" {
-			home, err := os.UserHomeDir()
-			if err != nil {
-				return "", err
-			}
-			base = filepath.Join(home, ".config")
-		}
-		return filepath.Join(base, "balls"), nil
-	}
 }

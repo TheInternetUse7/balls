@@ -1,6 +1,6 @@
 # BALLS - Background Anime List Logging System
 
-A lightweight Go daemon that watches [mpv](https://mpv.io/) via its IPC socket and automatically updates your [AniList](https://anilist.co/) progress when you reach **85%** of an episode.
+A lightweight Go daemon that watches [mpv](https://mpv.io/) via its IPC socket and automatically updates your [AniList](https://anilist.co/) progress when you reach a predefined percentage (default **85%**) of an episode.
 
 ---
 
@@ -10,7 +10,7 @@ A lightweight Go daemon that watches [mpv](https://mpv.io/) via its IPC socket a
 2. **Observe** – It subscribes to `filename` and `percent-pos` property events.
 3. **Parse** – When a new file loads, [anitogo](https://github.com/nssteinbrenner/anitogo) extracts the anime title and episode number natively in microseconds.
 4. **Resolve** – `chibi search "<title>"` is called in the background to obtain the AniList ID.
-5. **Trigger** – At 85% playback, `chibi update <ID> --progress <Episode>` fires once and locks, preventing duplicate updates even if the user seeks back.
+5. **Trigger** – At the configured threshold (default 85% playback), `chibi update <ID> --progress <Episode>` fires once and locks, preventing duplicate updates even if the user seeks back.
 
 ---
 
@@ -59,6 +59,9 @@ go install ./cmd/balls
 balls start              Start the background watcher loop
 balls status             Show current tracking state
 balls test <filename>    Dry-run: parse + search without updating AniList
+
+Configuration:
+  A config.json file will be automatically generated in your configuration directory upon first run. You can modify the `percent_threshold` inside it to configure the update threshold. Valid values are greater than 0 and up to 100.
 ```
 
 ### Example
@@ -109,4 +112,4 @@ balls/
 | mpv closes mid-session | Detects EOF, clears state, waits for mpv to reopen |
 | File has no episode number (movie) | Logs "no episode detected", skips tracking |
 | Chibi search returns nothing | Logs error, skips update attempts for this file |
-| User scrubs back past 85% | `IsUpdated` flag prevents duplicate updates |
+| User scrubs back past the threshold | `IsUpdated` flag prevents duplicate updates |
