@@ -1,6 +1,6 @@
 # BALLS - Background Anime List Logging System
 
-A lightweight Go daemon that watches [mpv](https://mpv.io/) via its IPC socket and automatically updates your [AniList](https://anilist.co/) progress when you reach a predefined percentage (default **85%**) of an episode. If AniList is unreachable, BALLS persists the update to `outbox.json` and retries automatically when connectivity returns.
+A lightweight Go daemon that watches [mpv](https://mpv.io/) via its IPC socket and automatically updates your [AniList](https://anilist.co/) progress when you reach a predefined percentage (default **85%**) of an episode.
 
 ---
 
@@ -60,11 +60,14 @@ go install ./cmd/balls
 balls start              Start the background watcher loop
 balls status             Show the last live watcher snapshot from status.json
 balls test <filename>    Dry-run: parse + search without updating AniList
+balls service <action>   Manage the background integration
+                         Actions: install | uninstall | start | stop | restart | status
 
 Configuration:
   A config.json file will be automatically generated in your configuration directory upon first run. You can modify the `percent_threshold` inside it to configure the update threshold. Valid values are greater than 0 and up to 100.
   A status.json snapshot is also kept in the same directory while the watcher is running.
   Offline updates are persisted in outbox.json and replayed automatically.
+  Watcher runs mirror logs to daemon.log in the same config directory.
 ```
 
 ### Example
@@ -85,8 +88,14 @@ balls test "High School DxD - S03E05 (BD 1080p H.264 FLAC) [Dual Audio] [IK].mkv
 # [balls test] Source    : active_list
 # [balls test] Dry-run complete — AniList NOT updated.
 
-# Start the daemon (keep this terminal open, or use a process manager):
+# Start the daemon in the foreground:
 balls start
+
+# Install BALLS as a background integration for the current user:
+balls service install
+
+# Inspect the background integration directly:
+balls service status
 
 # Inspect the current watcher snapshot from another shell:
 balls status
@@ -94,31 +103,9 @@ balls status
 
 ---
 
-## Project structure
+## Background Integration
 
-```
-balls/
-├── cmd/balls/main.go        CLI entry point & event loop
-├── pkg/
-│   ├── ipc/mpv.go           mpv IPC connection & streaming
-│   ├── outbox/store.go      durable offline AniList sync queue
-│   ├── parser/anitomy.go    Filename → title + episode (anitogo)
-│   ├── status/status.go     persisted runtime snapshot store
-│   ├── tracker/chibi.go     chibi JSON search/info/list/update wrappers
-│   └── state/session.go     Thread-safe per-file session state
-├── go.mod / go.sum
-└── README.md
-```
-
----
-
-## Edge cases handled
-
-| Scenario | Behaviour |
-|----------|-----------|
-| mpv not open at startup | Retries every 5 s with periodic waiting summaries instead of per-attempt spam |
-| mpv closes mid-session | Detects EOF, clears live state, updates status.json, waits for mpv to reopen |
-| File has no episode number (movie) | Logs "no episode detected", skips tracking |
-| AniList is offline when resolving or updating | Queues the event in `outbox.json` and retries when connectivity returns |
-| Anime is not in CURRENT/PLANNING/PAUSED | Logs a terminal error for that file and does not auto-retry |
-| User scrubs back past the threshold | Session delivery state prevents duplicate queue entries or updates |
+- Windows uses a per-user Startup-folder launcher named `BALLS.vbs`, which starts BALLS hidden without requiring an admin terminal.
+- Linux uses a per-user `systemd --user` unit named `balls.service`.
+- `balls service install` stores the current executable path in the launcher/unit. If you move the binary later, rerun `balls service install`.
+- Watcher runs now mirror console output to `daemon.log` in the BALLS config directory, with simple rollover to `daemon.log.1` when the log exceeds 5 MB.

@@ -13,77 +13,118 @@ import (
 	"time"
 
 	"balls/pkg/config"
+	"balls/pkg/daemonlog"
 
 	"balls/pkg/db"
 	"balls/pkg/ipc"
 	"balls/pkg/outbox"
 	"balls/pkg/parser"
 	"balls/pkg/resolver"
+	servicepkg "balls/pkg/service"
 	"balls/pkg/state"
 	statuspkg "balls/pkg/status"
 )
 
 func main() {
-	if len(os.Args) < 2 {
-		printUsage()
-		os.Exit(1)
-	}
-
-	switch os.Args[1] {
-	case "start":
-		cfg, err := config.Load()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Failed to load config: %v\n", err)
-			os.Exit(1)
-		}
-		runStart(cfg.PercentThreshold)
-	case "status":
-		runStatus()
-	case "test":
-		if len(os.Args) < 3 {
-			fmt.Fprintln(os.Stderr, "Usage: balls test <filename>")
-			os.Exit(1)
-		}
-		runTest(os.Args[2])
-	default:
-		fmt.Fprintf(os.Stderr, "Unknown command: %s\n", os.Args[1])
-		printUsage()
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-// --------------------------------------------------------------------------
-// commands
-// --------------------------------------------------------------------------
+type command struct {
+	name string
+	args []string
+}
+
+func run(args []string) error {
+	cmd, err := parseCommand(args)
+	if err != nil {
+		printUsage()
+		return err
+	}
+
+	switch cmd.name {
+	case "start":
+		cfg, err := config.Load()
+		if err != nil {
+			return fmt.Errorf("failed to load config: %w", err)
+		}
+		return runStart(cfg.PercentThreshold)
+	case "status":
+		return runStatus()
+	case "test":
+		return runTest(cmd.args[0])
+	case "service":
+		return runServiceCommand(cmd.args)
+	default:
+		printUsage()
+		return fmt.Errorf("unknown command: %s", cmd.name)
+	}
+}
+
+func parseCommand(args []string) (command, error) {
+	if len(args) == 0 {
+		return command{}, fmt.Errorf("missing command")
+	}
+
+	switch args[0] {
+	case "start", "status":
+		return command{name: args[0]}, nil
+	case "test":
+		if len(args) < 2 {
+			return command{}, fmt.Errorf("usage: balls test <filename>")
+		}
+		return command{name: "test", args: []string{args[1]}}, nil
+	case "service":
+		if len(args) < 2 {
+			return command{}, fmt.Errorf("usage: balls service <install|uninstall|start|stop|restart|status>")
+		}
+		return command{name: "service", args: args[1:]}, nil
+	default:
+		return command{}, fmt.Errorf("unknown command: %s", args[0])
+	}
+}
 
 // runStart is the main watcher loop. It connects to mpv, observes properties,
 // and processes incoming events until the process is killed.
-func runStart(percentThreshold float64) {
+func runStart(percentThreshold float64) error {
+	logStream, err := daemonlog.Start()
+	if err != nil {
+		return fmt.Errorf("failed to initialize daemon log: %w", err)
+	}
+	defer func() {
+		if closeErr := logStream.Close(); closeErr != nil {
+			fmt.Fprintf(os.Stderr, "[balls/log] Close error: %v\n", closeErr)
+		}
+	}()
+
 	fmt.Println("[balls] Starting watcher — waiting for mpv...")
 
 	relDB, err := db.Load()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[balls] Failed to load relations DB: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("[balls] failed to load relations DB: %w", err)
 	}
 	fmt.Printf("[balls] Relations DB: %s\n", relDB.Path())
 	outboxStore, err := outbox.Load()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[balls] Failed to load outbox store: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("[balls] failed to load outbox store: %w", err)
 	}
 	fmt.Printf("[balls] Outbox   : %s\n", outboxStore.Path())
+	logPath, err := daemonlog.Path()
+	if err != nil {
+		return fmt.Errorf("[balls] failed to resolve daemon log path: %w", err)
+	}
+	fmt.Printf("[balls] Log File : %s\n", logPath)
 
 	session := &state.Session{}
 	runtime, err := newWatcherRuntime(session, outboxStore, percentThreshold)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[balls] Failed to initialize runtime status: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("[balls] failed to initialize runtime status: %w", err)
 	}
 	defer runtime.Close()
 	if err := runtime.Start(); err != nil {
-		fmt.Fprintf(os.Stderr, "[balls] Failed to write initial runtime status: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("[balls] failed to write initial runtime status: %w", err)
 	}
 	syncer := newSyncManager(outboxStore, relDB, runtime)
 	defer syncer.Close()
@@ -92,8 +133,7 @@ func runStart(percentThreshold float64) {
 	waiting := &waitingLogger{}
 	waiting.Enter(time.Now())
 	if err := runtime.Transition(statuspkg.PhaseWaitingForMPV, "Waiting for mpv IPC socket.", nil); err != nil {
-		fmt.Fprintf(os.Stderr, "[balls] Failed to write waiting status: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("[balls] failed to write waiting status: %w", err)
 	}
 
 	for {
@@ -266,35 +306,39 @@ func handlePercentPos(ev ipc.MPVEvent, session *state.Session, percentThreshold 
 }
 
 // runStatus prints the current session state.
-func runStatus() {
+func runStatus() error {
 	store, err := statuspkg.NewStore()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[balls] Failed to open status store: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("[balls] failed to open status store: %w", err)
 	}
+
+	manager, err := servicepkg.New()
+	if err != nil {
+		return err
+	}
+	serviceStatus := manager.Status()
 
 	snap, err := store.Read()
 	if os.IsNotExist(err) {
-		fmt.Print(renderMissingStatus())
-		return
+		fmt.Print(renderFullStatus(serviceStatus, nil, time.Now()))
+		return nil
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[balls] Failed to read status snapshot: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("[balls] failed to read status snapshot: %w", err)
 	}
 
-	fmt.Print(renderSnapshotStatus(snap, time.Now()))
+	fmt.Print(renderFullStatus(serviceStatus, snap, time.Now()))
+	return nil
 }
 
 // runTest is a dry-run that parses the filename and runs the full resolution
 // flow without touching AniList.
-func runTest(filename string) {
+func runTest(filename string) error {
 	fmt.Printf("[balls test] Filename: %s\n", filename)
 
 	meta, err := parser.Parse(filename)
 	if err != nil {
-		fmt.Printf("[balls test] Parser error: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("[balls test] parser error: %w", err)
 	}
 
 	fmt.Printf("[balls test] Title   : %s\n", meta.AnimeTitle)
@@ -305,22 +349,69 @@ func runTest(filename string) {
 
 	relDB, err := db.Load()
 	if err != nil {
-		fmt.Printf("[balls test] Failed to load relations DB: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("[balls test] failed to load relations DB: %w", err)
 	}
 	fmt.Printf("[balls test] DB path : %s\n", relDB.Path())
 
 	fmt.Println("[balls test] Resolving against eligible AniList entries...")
 	res, err := resolver.Resolve(meta, relDB)
 	if err != nil {
-		fmt.Printf("[balls test] Resolution error: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("[balls test] resolution error: %w", err)
 	}
 
 	fmt.Printf("[balls test] AniList ID: %s\n", res.AniListID)
 	fmt.Printf("[balls test] Title     : %s\n", res.Title)
 	fmt.Printf("[balls test] Source    : %s\n", res.Source)
 	fmt.Println("[balls test] Dry-run complete — AniList NOT updated.")
+	return nil
+}
+
+func runServiceCommand(args []string) error {
+	manager, err := servicepkg.New()
+	if err != nil {
+		return err
+	}
+
+	out, err := handleServiceAction(args, manager)
+	if err != nil {
+		return err
+	}
+	fmt.Print(out)
+	return nil
+}
+
+func handleServiceAction(args []string, manager servicepkg.Manager) (string, error) {
+	if len(args) == 0 {
+		return "", fmt.Errorf("usage: balls service <install|uninstall|start|stop|restart|status>")
+	}
+
+	switch args[0] {
+	case "install":
+		if err := manager.Install(); err != nil {
+			return "", err
+		}
+	case "uninstall":
+		if err := manager.Uninstall(); err != nil {
+			return "", err
+		}
+	case "start":
+		if err := manager.Start(); err != nil {
+			return "", err
+		}
+	case "stop":
+		if err := manager.Stop(); err != nil {
+			return "", err
+		}
+	case "restart":
+		if err := manager.Restart(); err != nil {
+			return "", err
+		}
+	case "status":
+	default:
+		return "", fmt.Errorf("usage: balls service <install|uninstall|start|stop|restart|status>")
+	}
+
+	return renderServiceStatus(manager.Status()), nil
 }
 
 func printUsage() {
@@ -330,6 +421,8 @@ Usage:
   balls start              Start the background watcher loop
   balls status             Show the last live watcher snapshot from status.json
   balls test <filename>    Dry-run: parse filename and resolve AniList ID
+  balls service <action>   Manage the background integration
+                           Actions: install | uninstall | start | stop | restart | status
 
 Configuration:
   A config.json file will be automatically created next to relations.json on first start.
