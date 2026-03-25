@@ -6,7 +6,7 @@ A lightweight Go daemon that watches [mpv](https://mpv.io/) via its IPC socket a
 
 ## How it works
 
-1. **Connect** – BALLS dials mpv's IPC socket (Named Pipe on Windows, Unix socket on Linux/macOS) and retries every 5 s if mpv isn't open yet.
+1. **Connect** – BALLS dials mpv's IPC socket (Named Pipe on Windows, Unix socket on Linux/macOS) every 5 s until mpv is available, while keeping the terminal output concise.
 2. **Observe** – It subscribes to `filename` and `percent-pos` property events.
 3. **Parse** – When a new file loads, [anitogo](https://github.com/nssteinbrenner/anitogo) extracts the anime title and episode number natively in microseconds.
 4. **Resolve** – BALLS checks your AniList entries already present in Chibi list JSON, strictly in this order: `watching`, `planning`, then `paused`.
@@ -57,11 +57,12 @@ go install ./cmd/balls
 
 ```
 balls start              Start the background watcher loop
-balls status             Show current tracking state
+balls status             Show the last live watcher snapshot from status.json
 balls test <filename>    Dry-run: parse + search without updating AniList
 
 Configuration:
   A config.json file will be automatically generated in your configuration directory upon first run. You can modify the `percent_threshold` inside it to configure the update threshold. Valid values are greater than 0 and up to 100.
+  A status.json snapshot is also kept in the same directory while the watcher is running.
 ```
 
 ### Example
@@ -84,6 +85,9 @@ balls test "High School DxD - S03E05 (BD 1080p H.264 FLAC) [Dual Audio] [IK].mkv
 
 # Start the daemon (keep this terminal open, or use a process manager):
 balls start
+
+# Inspect the current watcher snapshot from another shell:
+balls status
 ```
 
 ---
@@ -96,6 +100,7 @@ balls/
 ├── pkg/
 │   ├── ipc/mpv.go           mpv IPC connection & streaming
 │   ├── parser/anitomy.go    Filename → title + episode (anitogo)
+│   ├── status/status.go     persisted runtime snapshot store
 │   ├── tracker/chibi.go     chibi JSON search/info/list/update wrappers
 │   └── state/session.go     Thread-safe per-file session state
 ├── go.mod / go.sum
@@ -108,8 +113,8 @@ balls/
 
 | Scenario | Behaviour |
 |----------|-----------|
-| mpv not open at startup | Retries connection every 5 s |
-| mpv closes mid-session | Detects EOF, clears state, waits for mpv to reopen |
+| mpv not open at startup | Retries every 5 s with periodic waiting summaries instead of per-attempt spam |
+| mpv closes mid-session | Detects EOF, clears live state, updates status.json, waits for mpv to reopen |
 | File has no episode number (movie) | Logs "no episode detected", skips tracking |
 | Anime is not in watching/planning/paused | Logs error, skips update attempts for this file |
 | User scrubs back past the threshold | `IsUpdated` flag prevents duplicate updates |

@@ -8,7 +8,6 @@ import (
 	"io"
 	"net"
 	"runtime"
-	"time"
 
 	"github.com/Microsoft/go-winio"
 )
@@ -40,28 +39,22 @@ func socketPath() string {
 	return "/tmp/mpvsocket"
 }
 
-// Connect dials the mpv IPC socket. It retries every 5 seconds until mpv is
-// available, logging each attempt. Returns once a connection is established.
+// Connect dials the mpv IPC socket once and returns an active client on success.
 func Connect() (*Client, error) {
 	path := socketPath()
 
-	for {
-		var conn net.Conn
-		var err error
+	var conn net.Conn
+	var err error
 
-		if runtime.GOOS == "windows" {
-			conn, err = winio.DialPipe(path, nil)
-		} else {
-			conn, err = net.Dial("unix", path)
-		}
-
-		if err == nil {
-			fmt.Println("[balls] Connected to mpv IPC socket.")
-			return &Client{conn: conn}, nil
-		}
-		fmt.Printf("[balls] mpv not found (%v). Retrying in 5s...\n", err)
-		time.Sleep(5 * time.Second)
+	if runtime.GOOS == "windows" {
+		conn, err = winio.DialPipe(path, nil)
+	} else {
+		conn, err = net.Dial("unix", path)
 	}
+	if err != nil {
+		return nil, err
+	}
+	return &Client{conn: conn}, nil
 }
 
 // ObserveProperties tells mpv to push events whenever filename or percent-pos changes.

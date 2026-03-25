@@ -10,6 +10,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"time"
 
 	"balls/pkg/config"
 
@@ -18,6 +19,7 @@ import (
 	"balls/pkg/parser"
 	"balls/pkg/resolver"
 	"balls/pkg/state"
+	statuspkg "balls/pkg/status"
 	"balls/pkg/tracker"
 )
 
@@ -67,44 +69,94 @@ func runStart(percentThreshold float64) {
 	fmt.Printf("[balls] Relations DB: %s\n", relDB.Path())
 
 	session := &state.Session{}
+	runtime, err := newWatcherRuntime(session, percentThreshold)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[balls] Failed to initialize runtime status: %v\n", err)
+		os.Exit(1)
+	}
+	defer runtime.Close()
+	if err := runtime.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "[balls] Failed to write initial runtime status: %v\n", err)
+		os.Exit(1)
+	}
+
+	waiting := &waitingLogger{}
+	waiting.Enter(time.Now())
+	if err := runtime.Transition(statuspkg.PhaseWaitingForMPV, "Waiting for mpv IPC socket.", nil); err != nil {
+		fmt.Fprintf(os.Stderr, "[balls] Failed to write waiting status: %v\n", err)
+		os.Exit(1)
+	}
 
 	for {
-		client, err := ipc.Connect()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "[balls] Fatal connection error: %v\n", err)
-			os.Exit(1)
-		}
+		client := waitForMPV(runtime, waiting)
+		fmt.Println("[balls] Connected to mpv IPC socket.")
 
 		if err := client.ObserveProperties(); err != nil {
 			fmt.Fprintf(os.Stderr, "[balls] Could not observe properties: %v\n", err)
+			if statusErr := runtime.Transition(statuspkg.PhaseWaitingForMPV, "Waiting for mpv IPC socket.", err); statusErr != nil {
+				fmt.Printf("[balls/status] Write error: %v\n", statusErr)
+			}
+			session.Reset("", "", "")
+			waiting.Enter(time.Now())
 			client.Close()
 			continue
 		}
 
+		if err := runtime.Transition(statuspkg.PhaseWatching, fmt.Sprintf("Watching mpv events (update threshold: %.1f%%).", percentThreshold), nil); err != nil {
+			fmt.Printf("[balls/status] Write error: %v\n", err)
+		}
 		fmt.Printf("[balls] Watching mpv events (update threshold: %.1f%%)...\n", percentThreshold)
-		processEvents(client, session, relDB, percentThreshold)
+		processEvents(client, session, relDB, percentThreshold, runtime)
 
 		client.Close()
+		session.Reset("", "", "")
+		if err := runtime.Transition(statuspkg.PhaseWaitingForMPV, "mpv disconnected. Waiting to reconnect.", nil); err != nil {
+			fmt.Printf("[balls/status] Write error: %v\n", err)
+		}
 		fmt.Println("[balls] mpv disconnected. Waiting for it to reopen...")
+		waiting.Enter(time.Now())
+	}
+}
+
+func waitForMPV(runtime *watcherRuntime, waiting *waitingLogger) *ipc.Client {
+	for {
+		client, err := ipc.Connect()
+		if err == nil {
+			waiting.Reset()
+			return client
+		}
+
+		runtime.SetLastError(err)
+		now := time.Now()
+		waiting.Enter(now)
+		if waiting.ShouldLogSummary(now) {
+			elapsed := waiting.Elapsed(now)
+			fmt.Printf("[balls] Still waiting for mpv IPC socket (%s elapsed).\n", elapsed)
+			if statusErr := runtime.Transition(statuspkg.PhaseWaitingForMPV, fmt.Sprintf("Still waiting for mpv IPC socket (%s elapsed).", elapsed), err); statusErr != nil {
+				fmt.Printf("[balls/status] Write error: %v\n", statusErr)
+			}
+		}
+
+		time.Sleep(mpvRetryInterval)
 	}
 }
 
 // processEvents reads from the mpv event channel until it closes.
-func processEvents(client *ipc.Client, session *state.Session, relDB *db.DB, percentThreshold float64) {
+func processEvents(client *ipc.Client, session *state.Session, relDB *db.DB, percentThreshold float64, runtime *watcherRuntime) {
 	events := client.Listen()
 
 	for ev := range events {
 		switch ev.Name {
 		case "filename":
-			handleFilenameChange(ev, session, relDB)
+			handleFilenameChange(ev, session, relDB, runtime)
 		case "percent-pos":
-			handlePercentPos(ev, session, percentThreshold)
+			handlePercentPos(ev, session, percentThreshold, runtime)
 		}
 	}
 }
 
 // handleFilenameChange fires when mpv loads a new file.
-func handleFilenameChange(ev ipc.MPVEvent, session *state.Session, relDB *db.DB) {
+func handleFilenameChange(ev ipc.MPVEvent, session *state.Session, relDB *db.DB, runtime *watcherRuntime) {
 	filename, ok := ev.Data.(string)
 	if !ok || filename == "" {
 		return
@@ -115,8 +167,11 @@ func handleFilenameChange(ev ipc.MPVEvent, session *state.Session, relDB *db.DB)
 	meta, err := parser.Parse(filename)
 	if err != nil {
 		fmt.Printf("[balls] Parser: %v\n", err)
-		session.Reset(filename, "")
-		session.MarkSearchFailed()
+		session.Reset(filename, "", "")
+		session.MarkSearchFailed(filename)
+		if statusErr := runtime.Transition(statuspkg.PhaseError, fmt.Sprintf("Could not parse %q.", filename), err); statusErr != nil {
+			fmt.Printf("[balls/status] Write error: %v\n", statusErr)
+		}
 		return
 	}
 
@@ -124,27 +179,39 @@ func handleFilenameChange(ev ipc.MPVEvent, session *state.Session, relDB *db.DB)
 	if meta.AnimeSeason != "" {
 		fmt.Printf("[balls] Season : %s\n", meta.AnimeSeason)
 	}
-	session.Reset(filename, meta.AnimeTitle)
+	session.Reset(filename, meta.AnimeTitle, meta.EpisodeNumber)
+	if err := runtime.Transition(statuspkg.PhaseResolving, fmt.Sprintf("Resolving AniList entry for %q.", meta.AnimeTitle), nil); err != nil {
+		fmt.Printf("[balls/status] Write error: %v\n", err)
+	}
 
 	// Resolve AniList ID in the background so we don't block the event loop.
 	go func(m *parser.EpisodeMeta) {
 		res, err := resolver.Resolve(m, relDB)
 		if err != nil {
 			fmt.Printf("[balls/resolver] Resolution failed: %v\n", err)
-			session.MarkSearchFailed()
+			if session.MarkSearchFailed(filename) {
+				if statusErr := runtime.Transition(statuspkg.PhaseError, fmt.Sprintf("Could not resolve AniList entry for %q.", m.AnimeTitle), err); statusErr != nil {
+					fmt.Printf("[balls/status] Write error: %v\n", statusErr)
+				}
+			}
 			return
 		}
 		fmt.Printf("[balls/resolver] Resolved: %s → ID %s (via %s)\n", res.Title, res.AniListID, res.Source)
-		session.SetResolved(res.AniListID, m.EpisodeNumber)
+		if session.SetResolved(filename, res.AniListID, m.EpisodeNumber, res.Source) {
+			if statusErr := runtime.Transition(statuspkg.PhaseReady, fmt.Sprintf("Ready to update AniList for %q.", res.Title), nil); statusErr != nil {
+				fmt.Printf("[balls/status] Write error: %v\n", statusErr)
+			}
+		}
 	}(meta)
 }
 
 // handlePercentPos fires on every seek/tick update from mpv.
-func handlePercentPos(ev ipc.MPVEvent, session *state.Session, percentThreshold float64) {
+func handlePercentPos(ev ipc.MPVEvent, session *state.Session, percentThreshold float64, runtime *watcherRuntime) {
 	pct, ok := ev.Data.(float64)
 	if !ok {
 		return
 	}
+	session.SetPlaybackPercent(pct)
 
 	snap := session.Snapshot()
 
@@ -156,17 +223,37 @@ func handlePercentPos(ev ipc.MPVEvent, session *state.Session, percentThreshold 
 		fmt.Printf("[balls] %.1f%% reached (%.1f%%) — updating AniList...\n", percentThreshold, pct)
 		if err := tracker.Update(snap.AniListID, snap.Episode); err != nil {
 			fmt.Printf("[balls/tracker] Update error: %v\n", err)
+			if statusErr := runtime.Transition(statuspkg.PhaseError, fmt.Sprintf("AniList update failed for ID %s.", snap.AniListID), err); statusErr != nil {
+				fmt.Printf("[balls/status] Write error: %v\n", statusErr)
+			}
 			return
 		}
 		session.MarkUpdated()
+		if err := runtime.Transition(statuspkg.PhaseUpdated, fmt.Sprintf("AniList updated for %q.", snap.AnimeTitle), nil); err != nil {
+			fmt.Printf("[balls/status] Write error: %v\n", err)
+		}
 	}
 }
 
 // runStatus prints the current session state.
 func runStatus() {
-	fmt.Println("[balls] status: BALLS is a single-process daemon.")
-	fmt.Println("        Run `balls start` in a terminal to start watching.")
-	fmt.Println("        (IPC status endpoint coming in a future release.)")
+	store, err := statuspkg.NewStore()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[balls] Failed to open status store: %v\n", err)
+		os.Exit(1)
+	}
+
+	snap, err := store.Read()
+	if os.IsNotExist(err) {
+		fmt.Print(renderMissingStatus())
+		return
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[balls] Failed to read status snapshot: %v\n", err)
+		os.Exit(1)
+	}
+
+	fmt.Print(renderSnapshotStatus(snap, time.Now()))
 }
 
 // runTest is a dry-run that parses the filename and runs the full resolution
@@ -211,7 +298,7 @@ func printUsage() {
 
 Usage:
   balls start              Start the background watcher loop
-  balls status             Show the currently tracked anime and progress
+  balls status             Show the last live watcher snapshot from status.json
   balls test <filename>    Dry-run: parse filename and resolve AniList ID
 
 Configuration:
