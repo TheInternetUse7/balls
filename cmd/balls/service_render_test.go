@@ -3,7 +3,6 @@ package main
 import (
 	"strings"
 	"testing"
-	"time"
 
 	servicepkg "balls/pkg/service"
 	statuspkg "balls/pkg/status"
@@ -35,7 +34,6 @@ func TestRenderServiceStatusRunningAndUnavailable(t *testing.T) {
 }
 
 func TestRenderFullStatusIncludesServiceAndWatcherSections(t *testing.T) {
-	now := time.Date(2026, 3, 25, 10, 0, 15, 0, time.UTC)
 	out := renderFullStatus(servicepkg.Status{
 		Supported: true,
 		Manager:   "scheduled_task",
@@ -45,9 +43,8 @@ func TestRenderFullStatusIncludesServiceAndWatcherSections(t *testing.T) {
 	}, &statuspkg.Snapshot{
 		Phase:            statuspkg.PhaseReady,
 		Message:          "Ready to update AniList.",
-		UpdatedAt:        now.Add(-5 * time.Second),
 		PercentThreshold: 85,
-	}, now)
+	})
 
 	if !strings.Contains(out, "[balls] service: scheduled_task (stopped)") {
 		t.Fatalf("renderFullStatus() missing service section:\n%s", out)

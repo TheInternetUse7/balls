@@ -39,14 +39,14 @@ func (r *stubRunner) CombinedOutput(name string, args ...string) ([]byte, error)
 	return nil, nil
 }
 
-type fakeSnapshotStore struct {
+type fakeStatusClient struct {
 	snap *statuspkg.Snapshot
 	err  error
-	seq  []fakeSnapshotRead
+	seq  []fakeStatusResponse
 	pos  int
 }
 
-func (s *fakeSnapshotStore) Read() (*statuspkg.Snapshot, error) {
+func (s *fakeStatusClient) Query() (*statuspkg.Snapshot, error) {
 	if len(s.seq) > 0 {
 		idx := s.pos
 		if idx >= len(s.seq) {
@@ -59,7 +59,7 @@ func (s *fakeSnapshotStore) Read() (*statuspkg.Snapshot, error) {
 	return s.snap, s.err
 }
 
-type fakeSnapshotRead struct {
+type fakeStatusResponse struct {
 	snap *statuspkg.Snapshot
 	err  error
 }
@@ -140,13 +140,10 @@ func TestSystemdManagerStatusNotInstalled(t *testing.T) {
 
 func TestWindowsStartupManagerInstallWritesLauncherAndStartsHidden(t *testing.T) {
 	launcherPath := filepath.Join(t.TempDir(), "Startup", WindowsLauncherName)
-	statusStore := &fakeSnapshotStore{
-		seq: []fakeSnapshotRead{
-			{err: os.ErrNotExist},
-			{snap: &statuspkg.Snapshot{
-				PID:       4242,
-				UpdatedAt: time.Date(2026, 3, 25, 10, 0, 0, 0, time.UTC),
-			}},
+	statusClient := &fakeStatusClient{
+		seq: []fakeStatusResponse{
+			{err: errors.New("not running")},
+			{snap: &statuspkg.Snapshot{PID: 4242}},
 		},
 	}
 	runner := &stubRunner{
@@ -165,8 +162,7 @@ func TestWindowsStartupManagerInstallWritesLauncherAndStartsHidden(t *testing.T)
 		executablePath: `C:\Program Files\BALLS\balls.exe`,
 		daemonLogPath:  `C:\Users\a\AppData\Roaming\balls\daemon.log`,
 		launcherPath:   launcherPath,
-		statusStore:    statusStore,
-		now:            func() time.Time { return time.Date(2026, 3, 25, 10, 0, 5, 0, time.UTC) },
+		statusClient:   statusClient,
 		sleep:          func(time.Duration) {},
 		startTimeout:   50 * time.Millisecond,
 		pollInterval:   time.Millisecond,
@@ -194,7 +190,6 @@ func TestWindowsStartupManagerStatusParsesLauncherAndRunningPID(t *testing.T) {
 		t.Fatalf("WriteFile() error = %v", err)
 	}
 
-	now := time.Date(2026, 3, 25, 10, 0, 0, 0, time.UTC)
 	runner := &stubRunner{
 		lookups: map[string]error{
 			"schtasks": errors.New("missing"),
@@ -210,11 +205,9 @@ func TestWindowsStartupManagerStatusParsesLauncherAndRunningPID(t *testing.T) {
 		executablePath: `C:\Current\balls.exe`,
 		daemonLogPath:  `C:\Users\a\AppData\Roaming\balls\daemon.log`,
 		launcherPath:   launcherPath,
-		statusStore: &fakeSnapshotStore{snap: &statuspkg.Snapshot{
-			PID:       4242,
-			UpdatedAt: now.Add(-5 * time.Second),
+		statusClient: &fakeStatusClient{snap: &statuspkg.Snapshot{
+			PID: 4242,
 		}},
-		now: func() time.Time { return now },
 	}
 
 	status := manager.Status()
@@ -245,8 +238,7 @@ func TestWindowsStartupManagerStopAndUninstallAreIdempotent(t *testing.T) {
 		executablePath: `C:\Current\balls.exe`,
 		daemonLogPath:  `C:\Users\a\AppData\Roaming\balls\daemon.log`,
 		launcherPath:   launcherPath,
-		statusStore:    &fakeSnapshotStore{err: os.ErrNotExist},
-		now:            time.Now,
+		statusClient:   &fakeStatusClient{err: errors.New("not running")},
 	}
 
 	if err := manager.Stop(); err != nil {
@@ -260,17 +252,16 @@ func TestWindowsStartupManagerStopAndUninstallAreIdempotent(t *testing.T) {
 	}
 }
 
-func TestWindowsStartupManagerStartWaitsForFreshHeartbeat(t *testing.T) {
+func TestWindowsStartupManagerStartWaitsForRunningEndpoint(t *testing.T) {
 	launcherPath := filepath.Join(t.TempDir(), WindowsLauncherName)
 	if err := os.WriteFile(launcherPath, []byte(renderWindowsStartupLauncher(`C:\Program Files\BALLS\balls.exe`)), 0o644); err != nil {
 		t.Fatalf("WriteFile() error = %v", err)
 	}
 
-	now := time.Date(2026, 3, 25, 10, 0, 0, 0, time.UTC)
-	statusStore := &fakeSnapshotStore{
-		seq: []fakeSnapshotRead{
-			{err: os.ErrNotExist},
-			{snap: &statuspkg.Snapshot{PID: 5150, UpdatedAt: now.Add(-5 * time.Second)}},
+	statusClient := &fakeStatusClient{
+		seq: []fakeStatusResponse{
+			{err: errors.New("not running")},
+			{snap: &statuspkg.Snapshot{PID: 5150}},
 		},
 	}
 	runner := &stubRunner{
@@ -289,8 +280,7 @@ func TestWindowsStartupManagerStartWaitsForFreshHeartbeat(t *testing.T) {
 		executablePath: `C:\Program Files\BALLS\balls.exe`,
 		daemonLogPath:  `C:\Users\a\AppData\Roaming\balls\daemon.log`,
 		launcherPath:   launcherPath,
-		statusStore:    statusStore,
-		now:            func() time.Time { return now },
+		statusClient:   statusClient,
 		sleep:          func(time.Duration) {},
 		startTimeout:   50 * time.Millisecond,
 		pollInterval:   time.Millisecond,

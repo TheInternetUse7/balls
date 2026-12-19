@@ -67,8 +67,8 @@ type runner interface {
 	CombinedOutput(name string, args ...string) ([]byte, error)
 }
 
-type snapshotStore interface {
-	Read() (*statuspkg.Snapshot, error)
+type statusQuerier interface {
+	Query() (*statuspkg.Snapshot, error)
 }
 
 type execRunner struct{}
@@ -115,17 +115,16 @@ func newManager(goos string, r runner, executablePath, daemonLogPath string) (Ma
 		if err != nil {
 			return nil, err
 		}
-		statusStore, err := statuspkg.NewStore()
+		statusClient, err := statuspkg.NewClient()
 		if err != nil {
-			return nil, fmt.Errorf("open status store: %w", err)
+			return nil, fmt.Errorf("prepare status client: %w", err)
 		}
 		return &windowsStartupManager{
 			runner:         r,
 			executablePath: executablePath,
 			daemonLogPath:  daemonLogPath,
 			launcherPath:   launcherPath,
-			statusStore:    statusStore,
-			now:            time.Now,
+			statusClient:   statusClient,
 			sleep:          time.Sleep,
 			startTimeout:   windowsStartTimeout,
 			pollInterval:   windowsPollInterval,
@@ -318,8 +317,7 @@ type windowsStartupManager struct {
 	executablePath string
 	daemonLogPath  string
 	launcherPath   string
-	statusStore    snapshotStore
-	now            func() time.Time
+	statusClient   statusQuerier
 	sleep          func(time.Duration)
 	startTimeout   time.Duration
 	pollInterval   time.Duration
@@ -460,26 +458,12 @@ func (m *windowsStartupManager) ensureAvailable() error {
 }
 
 func (m *windowsStartupManager) runningPID() (int, error) {
-	if m.statusStore == nil {
+	if m.statusClient == nil {
 		return 0, nil
 	}
 
-	snap, err := m.statusStore.Read()
-	if os.IsNotExist(err) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, fmt.Errorf("read status snapshot: %w", err)
-	}
-	if snap == nil || snap.PID <= 0 {
-		return 0, nil
-	}
-
-	now := time.Now
-	if m.now != nil {
-		now = m.now
-	}
-	if statuspkg.IsStale(*snap, now()) {
+	snap, err := m.statusClient.Query()
+	if err != nil || snap == nil || snap.PID <= 0 {
 		return 0, nil
 	}
 
@@ -504,7 +488,7 @@ func (m *windowsStartupManager) waitForRunning() error {
 			return nil
 		}
 		if !time.Now().Before(deadline) {
-			return fmt.Errorf("BALLS started but no fresh watcher heartbeat was observed within %s", m.startTimeoutValue())
+			return fmt.Errorf("BALLS started but no watcher status endpoint responded within %s", m.startTimeoutValue())
 		}
 		m.sleepFor(m.pollIntervalValue())
 	}

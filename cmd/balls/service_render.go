@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"strings"
-	"time"
 
 	servicepkg "balls/pkg/service"
 	statuspkg "balls/pkg/status"
@@ -30,7 +29,7 @@ func renderServiceStatus(status servicepkg.Status) string {
 	return b.String()
 }
 
-func renderFullStatus(serviceStatus servicepkg.Status, snap *statuspkg.Snapshot, now time.Time) string {
+func renderFullStatus(serviceStatus servicepkg.Status, snap *statuspkg.Snapshot) string {
 	var b strings.Builder
 	b.WriteString(renderServiceStatus(serviceStatus))
 	b.WriteString("\n")
@@ -38,7 +37,7 @@ func renderFullStatus(serviceStatus servicepkg.Status, snap *statuspkg.Snapshot,
 		b.WriteString(renderMissingStatus())
 		return b.String()
 	}
-	b.WriteString(renderSnapshotStatus(snap, now))
+	b.WriteString(renderSnapshotStatus(snap))
 	return b.String()
 }
 

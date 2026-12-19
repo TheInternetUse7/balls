@@ -18,71 +18,41 @@ const (
 
 type watcherRuntime struct {
 	mu               sync.Mutex
-	store            *statuspkg.Store
 	session          *state.Session
 	phase            statuspkg.Phase
 	message          string
 	lastError        string
 	percentThreshold float64
-	now              func() time.Time
-	stopCh           chan struct{}
-	stopOnce         sync.Once
+	server           *statuspkg.Server
 }
 
-func newWatcherRuntime(session *state.Session, percentThreshold float64) (*watcherRuntime, error) {
-	store, err := statuspkg.NewStore()
-	if err != nil {
-		return nil, err
-	}
-	return newWatcherRuntimeWithStore(session, store, percentThreshold, time.Now), nil
-}
-
-func newWatcherRuntimeWithStore(session *state.Session, store *statuspkg.Store, percentThreshold float64, now func() time.Time) *watcherRuntime {
-	if now == nil {
-		now = time.Now
-	}
+func newWatcherRuntime(session *state.Session, percentThreshold float64) *watcherRuntime {
 	return &watcherRuntime{
-		store:            store,
 		session:          session,
 		phase:            statuspkg.PhaseStarting,
 		message:          "Starting watcher.",
 		percentThreshold: percentThreshold,
-		now:              now,
-		stopCh:           make(chan struct{}),
 	}
 }
 
+// Start begins serving the in-memory watcher snapshot over local IPC.
 func (w *watcherRuntime) Start() error {
-	if err := w.persist(); err != nil {
+	server, err := statuspkg.Serve(w.snapshot)
+	if err != nil {
 		return err
 	}
-
-	go func() {
-		ticker := time.NewTicker(statuspkg.HeartbeatInterval)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ticker.C:
-				if err := w.persist(); err != nil {
-					fmt.Printf("[balls/status] Heartbeat write error: %v\n", err)
-				}
-			case <-w.stopCh:
-				return
-			}
-		}
-	}()
-
+	w.server = server
 	return nil
 }
 
+// Close stops the local IPC status server.
 func (w *watcherRuntime) Close() {
-	w.stopOnce.Do(func() {
-		close(w.stopCh)
-	})
+	if w.server != nil {
+		w.server.Close()
+	}
 }
 
-func (w *watcherRuntime) Transition(phase statuspkg.Phase, message string, err error) error {
+func (w *watcherRuntime) Transition(phase statuspkg.Phase, message string, err error) {
 	w.mu.Lock()
 	w.phase = phase
 	w.message = message
@@ -92,7 +62,6 @@ func (w *watcherRuntime) Transition(phase statuspkg.Phase, message string, err e
 		w.lastError = ""
 	}
 	w.mu.Unlock()
-	return w.persist()
 }
 
 func (w *watcherRuntime) SetLastError(err error) {
@@ -105,14 +74,6 @@ func (w *watcherRuntime) SetLastError(err error) {
 	w.mu.Unlock()
 }
 
-func (w *watcherRuntime) PersistNow() error {
-	return w.persist()
-}
-
-func (w *watcherRuntime) persist() error {
-	return w.store.Write(w.snapshot())
-}
-
 func (w *watcherRuntime) snapshot() statuspkg.Snapshot {
 	sessionSnap := w.session.Snapshot()
 
@@ -123,7 +84,6 @@ func (w *watcherRuntime) snapshot() statuspkg.Snapshot {
 		PID:              os.Getpid(),
 		Phase:            w.phase,
 		Message:          w.message,
-		UpdatedAt:        w.now(),
 		CurrentFile:      sessionSnap.CurrentFile,
 		AnimeTitle:       sessionSnap.AnimeTitle,
 		Episode:          sessionSnap.Episode,
@@ -173,24 +133,12 @@ func (w *waitingLogger) Reset() {
 
 func renderMissingStatus() string {
 	return "[balls] status: BALLS is not currently running.\n" +
-		"        No status snapshot was found.\n"
+		"        No live watcher status endpoint responded.\n"
 }
 
-func renderSnapshotStatus(snap *statuspkg.Snapshot, now time.Time) string {
+func renderSnapshotStatus(snap *statuspkg.Snapshot) string {
 	var b strings.Builder
-	age := now.Sub(snap.UpdatedAt).Round(time.Second)
-	if age < 0 {
-		age = 0
-	}
-
-	if statuspkg.IsStale(*snap, now) {
-		fmt.Fprintf(&b, "[balls] status: stale (%s old)\n", humanAge(age))
-		fmt.Fprintf(&b, "        Last Phase: %s\n", snap.Phase)
-	} else {
-		fmt.Fprintf(&b, "[balls] status: %s\n", snap.Phase)
-	}
-
-	fmt.Fprintf(&b, "        Updated  : %s\n", humanAgeAgo(age))
+	fmt.Fprintf(&b, "[balls] status: %s\n", snap.Phase)
 	if snap.Message != "" {
 		fmt.Fprintf(&b, "        Message  : %s\n", snap.Message)
 	}
@@ -218,18 +166,4 @@ func renderSnapshotStatus(snap *statuspkg.Snapshot, now time.Time) string {
 		fmt.Fprintf(&b, "        Error    : %s\n", snap.LastError)
 	}
 	return b.String()
-}
-
-func humanAge(d time.Duration) string {
-	if d <= 0 {
-		return "just now"
-	}
-	return d.String()
-}
-
-func humanAgeAgo(d time.Duration) string {
-	if d <= 0 {
-		return "just now"
-	}
-	return humanAge(d) + " ago"
 }

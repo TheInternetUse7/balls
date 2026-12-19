@@ -1,21 +1,35 @@
 package status
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
-func TestStoreWriteAndRead(t *testing.T) {
-	store := NewStoreAt(filepath.Join(t.TempDir(), "status.json"))
+var testEndpointSeq atomic.Int64
 
-	want := Snapshot{
+func testEndpoint(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return fmt.Sprintf(`\\.\pipe\balls-status-test-%d-%d`, os.Getpid(), testEndpointSeq.Add(1))
+	}
+	return filepath.Join(t.TempDir(), "status.sock")
+}
+
+func TestServeAtAndQueryLiveSnapshot(t *testing.T) {
+	endpoint := testEndpoint(t)
+
+	var mu sync.Mutex
+	current := Snapshot{
 		PID:              1234,
 		Phase:            PhaseReady,
 		Message:          "Ready to update AniList.",
-		UpdatedAt:        time.Date(2026, 3, 25, 10, 0, 0, 0, time.UTC),
 		CurrentFile:      "Cowboy Bebop - 01.mkv",
 		AnimeTitle:       "Cowboy Bebop",
 		Episode:          "01",
@@ -24,74 +38,99 @@ func TestStoreWriteAndRead(t *testing.T) {
 		AniListID:        "1",
 		Source:           "cache",
 	}
-
-	if err := store.Write(want); err != nil {
-		t.Fatalf("Write() error = %v", err)
-	}
-
-	got, err := store.Read()
+	server, err := ServeAt(endpoint, func() Snapshot {
+		mu.Lock()
+		defer mu.Unlock()
+		return current
+	})
 	if err != nil {
-		t.Fatalf("Read() error = %v", err)
+		t.Fatalf("ServeAt() error = %v", err)
+	}
+	defer server.Close()
+
+	if server.Endpoint() != endpoint {
+		t.Fatalf("Endpoint() = %q, want %q", server.Endpoint(), endpoint)
 	}
 
-	if got.Phase != want.Phase || got.AniListID != want.AniListID || got.PlaybackPercent != want.PlaybackPercent {
-		t.Fatalf("Read() = %+v, want %+v", got, want)
+	got, err := QueryAt(endpoint, time.Second)
+	if err != nil {
+		t.Fatalf("QueryAt() error = %v", err)
+	}
+	if got.PID != 1234 || got.Phase != PhaseReady || got.AniListID != "1" || got.PlaybackPercent != 42.5 {
+		t.Fatalf("QueryAt() = %+v, want live snapshot", got)
+	}
+
+	mu.Lock()
+	current.Phase = PhaseUpdated
+	current.Message = "AniList updated."
+	current.LastError = "push failed"
+	mu.Unlock()
+
+	got, err = QueryAt(endpoint, time.Second)
+	if err != nil {
+		t.Fatalf("QueryAt(updated) error = %v", err)
+	}
+	if got.Phase != PhaseUpdated || got.Message != "AniList updated." || got.LastError != "push failed" {
+		t.Fatalf("QueryAt(updated) = %+v, want updated snapshot", got)
 	}
 }
 
-func TestStoreWriteReplacesExistingSnapshot(t *testing.T) {
-	store := NewStoreAt(filepath.Join(t.TempDir(), "status.json"))
-
-	first := Snapshot{
-		Phase:            PhaseWaitingForMPV,
-		Message:          "Waiting for mpv IPC socket.",
-		UpdatedAt:        time.Date(2026, 3, 25, 10, 0, 0, 0, time.UTC),
-		PercentThreshold: 85.0,
-	}
-	second := Snapshot{
-		Phase:            PhaseUpdated,
-		Message:          "AniList updated.",
-		UpdatedAt:        time.Date(2026, 3, 25, 10, 0, 5, 0, time.UTC),
-		AnimeTitle:       "Cowboy Bebop",
-		Episode:          "01",
-		PercentThreshold: 85.0,
-	}
-
-	if err := store.Write(first); err != nil {
-		t.Fatalf("Write(first) error = %v", err)
-	}
-	if err := store.Write(second); err != nil {
-		t.Fatalf("Write(second) error = %v", err)
-	}
-
-	got, err := store.Read()
+func TestServeAtRejectsActiveEndpoint(t *testing.T) {
+	endpoint := testEndpoint(t)
+	server, err := ServeAt(endpoint, func() Snapshot { return Snapshot{PID: 1, Phase: PhaseStarting} })
 	if err != nil {
-		t.Fatalf("Read() error = %v", err)
+		t.Fatalf("ServeAt() error = %v", err)
 	}
-	if got.Phase != PhaseUpdated || got.AnimeTitle != "Cowboy Bebop" {
-		t.Fatalf("Read() = %+v, want second snapshot", got)
+	defer server.Close()
+
+	if _, err := ServeAt(endpoint, func() Snapshot { return Snapshot{PID: 2} }); err == nil {
+		t.Fatal("second ServeAt() error = nil, want endpoint-in-use error")
+	}
+}
+
+func TestServerCloseReleasesEndpoint(t *testing.T) {
+	endpoint := testEndpoint(t)
+	server, err := ServeAt(endpoint, func() Snapshot { return Snapshot{PID: 1, Phase: PhaseStarting} })
+	if err != nil {
+		t.Fatalf("ServeAt() error = %v", err)
 	}
 
-	entries, err := os.ReadDir(filepath.Dir(store.Path()))
-	if err != nil {
-		t.Fatalf("ReadDir() error = %v", err)
+	server.Close()
+	server.Close() // idempotent
+
+	if _, err := QueryAt(endpoint, 300*time.Millisecond); err == nil {
+		t.Fatal("QueryAt() after Close error = nil, want unavailable endpoint")
 	}
-	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), "status-") && strings.HasSuffix(entry.Name(), ".tmp") {
-			t.Fatalf("unexpected temp file left behind: %s", entry.Name())
+	if runtime.GOOS != "windows" {
+		if _, err := os.Stat(endpoint); !os.IsNotExist(err) {
+			t.Fatalf("socket still exists after Close, stat error = %v", err)
 		}
 	}
 }
 
-func TestIsStale(t *testing.T) {
-	now := time.Date(2026, 3, 25, 10, 0, 15, 0, time.UTC)
-	fresh := Snapshot{UpdatedAt: now.Add(-10 * time.Second)}
-	stale := Snapshot{UpdatedAt: now.Add(-16 * time.Second)}
-
-	if IsStale(fresh, now) {
-		t.Fatal("fresh snapshot reported as stale")
+func TestQueryAtUnavailableEndpoint(t *testing.T) {
+	if _, err := QueryAt(testEndpoint(t), 200*time.Millisecond); err == nil {
+		t.Fatal("QueryAt() error = nil, want unavailable endpoint error")
 	}
-	if !IsStale(stale, now) {
-		t.Fatal("stale snapshot reported as fresh")
+}
+
+func TestEndpointForIsStableAndUserScoped(t *testing.T) {
+	pipeA := endpointFor("windows", `C:\Users\alice\AppData\Roaming\balls`)
+	pipeA2 := endpointFor("windows", `C:\Users\alice\AppData\Roaming\balls`)
+	pipeB := endpointFor("windows", `C:\Users\bob\AppData\Roaming\balls`)
+	if pipeA != pipeA2 {
+		t.Fatalf("windows endpoint not stable: %q != %q", pipeA, pipeA2)
+	}
+	if pipeA == pipeB {
+		t.Fatalf("windows endpoints for different users collide: %q", pipeA)
+	}
+	if !strings.HasPrefix(pipeA, `\\.\pipe\balls-status-`) {
+		t.Fatalf("windows endpoint = %q, want named pipe", pipeA)
+	}
+
+	sockA := endpointFor("linux", "/home/alice/.config/balls")
+	sockB := endpointFor("linux", "/home/bob/.config/balls")
+	if sockA == sockB || !strings.HasSuffix(sockA, "status.sock") {
+		t.Fatalf("unix endpoints = %q, %q, want distinct status.sock paths", sockA, sockB)
 	}
 }

@@ -84,7 +84,7 @@ go install ./cmd/balls
 
 ```
 balls start              Start the background watcher loop
-balls status             Show the last live watcher snapshot from status.json
+balls status             Show the live watcher snapshot via local IPC
 balls test <filename>    Dry-run: parse + resolve against Chibi's local snapshot
 balls service <action>   Manage the background integration
                          Actions: install | uninstall | start | stop | restart | status
@@ -93,7 +93,7 @@ Configuration:
   A config.json file is created in the BALLS config directory on first run.
   percent_threshold changes the playback percentage required to update (greater than 0, at most 100).
   chibi_path optionally selects a specific Chibi v2 executable instead of looking up `chibi` on PATH.
-  A status.json snapshot is also kept in the same directory while the watcher is running.
+  Live watcher status is served in memory over a local named pipe (Windows) or Unix socket.
   Updates are staged in Chibi's SQLite state. Pending changes belong to Chibi: use `chibi status`,
   `chibi diff`, and `chibi push` or `chibi sync` to review and publish them.
   Watcher runs mirror logs to daemon.log in the same config directory.
