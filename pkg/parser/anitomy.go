@@ -8,14 +8,15 @@ import (
 	"github.com/nssteinbrenner/anitogo"
 )
 
-// EpisodeMeta holds the extracted title, season, episode, and the search query
-// that should be sent to chibi.
+// EpisodeMeta holds the extracted title, season, episode, and a derived
+// search query.
 type EpisodeMeta struct {
 	AnimeTitle    string
 	AnimeSeason   string // empty when no season is detected
 	EpisodeNumber string
-	// SearchQuery is the string to pass to `chibi search`. When a season is
-	// present it looks like "Title Season 3"; otherwise it equals AnimeTitle.
+	// SearchQuery is a title query derived from the parsed filename. When a
+	// season is present it looks like "Title Season 3"; otherwise it equals
+	// AnimeTitle.
 	SearchQuery string
 }
 

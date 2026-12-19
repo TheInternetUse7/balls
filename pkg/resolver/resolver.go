@@ -16,6 +16,12 @@ import (
 
 var eligibleStatuses = []string{"CURRENT", "PLANNING", "PAUSED"}
 
+// Tracker is the subset of the Chibi client used for resolution.
+type Tracker interface {
+	List() ([]tracker.ListEntry, error)
+	LookupTitles(ids []string) (map[string]tracker.Titles, error)
+}
+
 // Result is the output of a successful resolution.
 type Result struct {
 	AniListID string
@@ -34,29 +40,52 @@ func cacheKey(meta *parser.EpisodeMeta) string {
 }
 
 // Resolve resolves a parsed episode against cached or eligible list entries.
-func Resolve(meta *parser.EpisodeMeta, relDB *db.DB) (*Result, error) {
+// If the primary cached titles do not match, it fetches full title metadata
+// (including alternate titles and synonyms) for eligible entries and retries.
+func Resolve(meta *parser.EpisodeMeta, relDB *db.DB, client Tracker) (*Result, error) {
+	key := cacheKey(meta)
 	if res := resolveFromCache(meta, relDB); res != nil {
-		fmt.Printf("[balls/resolver] ✓ Matched via Cache (key=%q)\n", cacheKey(meta))
+		fmt.Printf("[balls/resolver] ✓ Matched via Cache (key=%q)\n", key)
 		return res, nil
 	}
 
-	entries, err := tracker.List()
+	entries, err := client.List()
 	if err != nil {
 		return nil, err
 	}
-	return ResolveWithEntries(meta, relDB, entries)
+	if res := matchEntriesAndRecord(meta, relDB, entries); res != nil {
+		return res, nil
+	}
+
+	enriched, err := enrichEligibleEntries(entries, client)
+	if err != nil {
+		return nil, fmt.Errorf("no local title match and metadata lookup failed: %w", err)
+	}
+	if res := matchEntriesAndRecord(meta, relDB, enriched); res != nil {
+		return res, nil
+	}
+
+	return nil, fmt.Errorf("no eligible AniList entry found in watching, planning, or paused for %q", meta.AnimeTitle)
 }
 
 // ResolveWithEntries resolves a parsed episode using a caller-provided AniList
 // list snapshot.
 func ResolveWithEntries(meta *parser.EpisodeMeta, relDB *db.DB, entries []tracker.ListEntry) (*Result, error) {
 	key := cacheKey(meta)
-
 	if res := resolveFromCache(meta, relDB); res != nil {
 		fmt.Printf("[balls/resolver] ✓ Matched via Cache (key=%q)\n", key)
 		return res, nil
 	}
 
+	if res := matchEntriesAndRecord(meta, relDB, entries); res != nil {
+		return res, nil
+	}
+
+	return nil, fmt.Errorf("no eligible AniList entry found in watching, planning, or paused for %q", meta.AnimeTitle)
+}
+
+func matchEntriesAndRecord(meta *parser.EpisodeMeta, relDB *db.DB, entries []tracker.ListEntry) *Result {
+	key := cacheKey(meta)
 	if res := matchEligibleEntries(meta, eligibleEntriesFrom(entries)); res != nil {
 		fmt.Printf("[balls/resolver] ✓ Matched via Eligible List → %s (%s)\n", res.Title, res.AniListID)
 		_ = relDB.Put(key, db.Relation{
@@ -64,10 +93,37 @@ func ResolveWithEntries(meta *parser.EpisodeMeta, relDB *db.DB, entries []tracke
 			Title:     res.Title,
 			Source:    "active_list",
 		})
-		return res, nil
+		return res
+	}
+	return nil
+}
+
+func enrichEligibleEntries(entries []tracker.ListEntry, client Tracker) ([]tracker.ListEntry, error) {
+	eligible := eligibleEntriesFrom(entries)
+	if len(eligible) == 0 {
+		return entries, nil
 	}
 
-	return nil, fmt.Errorf("no eligible AniList entry found in watching, planning, or paused for %q", meta.AnimeTitle)
+	ids := make([]string, 0, len(eligible))
+	for _, entry := range eligible {
+		ids = append(ids, entry.ID)
+	}
+	titlesByID, err := client.LookupTitles(ids)
+	if err != nil {
+		return nil, err
+	}
+
+	enriched := make([]tracker.ListEntry, len(entries))
+	copy(enriched, entries)
+	for i := range enriched {
+		fetched, ok := titlesByID[enriched[i].ID]
+		if !ok {
+			continue
+		}
+		enriched[i].Titles = enriched[i].Titles.Merge(fetched)
+		enriched[i].Title = enriched[i].Titles.Preferred()
+	}
+	return enriched, nil
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

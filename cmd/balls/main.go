@@ -17,12 +17,12 @@ import (
 
 	"balls/pkg/db"
 	"balls/pkg/ipc"
-	"balls/pkg/outbox"
 	"balls/pkg/parser"
 	"balls/pkg/resolver"
 	servicepkg "balls/pkg/service"
 	"balls/pkg/state"
 	statuspkg "balls/pkg/status"
+	"balls/pkg/tracker"
 )
 
 func main() {
@@ -50,11 +50,15 @@ func run(args []string) error {
 		if err != nil {
 			return fmt.Errorf("failed to load config: %w", err)
 		}
-		return runStart(cfg.PercentThreshold)
+		return runStart(cfg)
 	case "status":
 		return runStatus()
 	case "test":
-		return runTest(cmd.args[0])
+		cfg, err := config.Load()
+		if err != nil {
+			return fmt.Errorf("failed to load config: %w", err)
+		}
+		return runTest(cmd.args[0], cfg)
 	case "service":
 		return runServiceCommand(cmd.args)
 	default:
@@ -88,7 +92,7 @@ func parseCommand(args []string) (command, error) {
 
 // runStart is the main watcher loop. It connects to mpv, observes properties,
 // and processes incoming events until the process is killed.
-func runStart(percentThreshold float64) error {
+func runStart(cfg *config.Config) error {
 	logStream, err := daemonlog.Start()
 	if err != nil {
 		return fmt.Errorf("failed to initialize daemon log: %w", err)
@@ -99,26 +103,30 @@ func runStart(percentThreshold float64) error {
 		}
 	}()
 
-	fmt.Println("[balls] Starting watcher — waiting for mpv...")
+	chibi := tracker.New(cfg.ChibiPath)
+	version, err := chibi.CheckVersion()
+	if err != nil {
+		return fmt.Errorf("[balls] %w", err)
+	}
+
+	fmt.Println("[balls] Starting watcher - waiting for mpv...")
+	fmt.Printf("[balls] Chibi    : %s (%s)\n", version.Raw, version.BinaryPath)
 
 	relDB, err := db.Load()
 	if err != nil {
 		return fmt.Errorf("[balls] failed to load relations DB: %w", err)
 	}
 	fmt.Printf("[balls] Relations DB: %s\n", relDB.Path())
-	outboxStore, err := outbox.Load()
-	if err != nil {
-		return fmt.Errorf("[balls] failed to load outbox store: %w", err)
-	}
-	fmt.Printf("[balls] Outbox   : %s\n", outboxStore.Path())
 	logPath, err := daemonlog.Path()
 	if err != nil {
 		return fmt.Errorf("[balls] failed to resolve daemon log path: %w", err)
 	}
 	fmt.Printf("[balls] Log File : %s\n", logPath)
 
+	refreshChibiOnStartup(chibi)
+
 	session := &state.Session{}
-	runtime, err := newWatcherRuntime(session, outboxStore, percentThreshold)
+	runtime, err := newWatcherRuntime(session, cfg.PercentThreshold)
 	if err != nil {
 		return fmt.Errorf("[balls] failed to initialize runtime status: %w", err)
 	}
@@ -126,9 +134,6 @@ func runStart(percentThreshold float64) error {
 	if err := runtime.Start(); err != nil {
 		return fmt.Errorf("[balls] failed to write initial runtime status: %w", err)
 	}
-	syncer := newSyncManager(outboxStore, relDB, runtime)
-	defer syncer.Close()
-	syncer.Start()
 
 	waiting := &waitingLogger{}
 	waiting.Enter(time.Now())
@@ -151,11 +156,11 @@ func runStart(percentThreshold float64) error {
 			continue
 		}
 
-		if err := runtime.Transition(statuspkg.PhaseWatching, fmt.Sprintf("Watching mpv events (update threshold: %.1f%%).", percentThreshold), nil); err != nil {
+		if err := runtime.Transition(statuspkg.PhaseWatching, fmt.Sprintf("Watching mpv events (update threshold: %.1f%%).", cfg.PercentThreshold), nil); err != nil {
 			fmt.Printf("[balls/status] Write error: %v\n", err)
 		}
-		fmt.Printf("[balls] Watching mpv events (update threshold: %.1f%%)...\n", percentThreshold)
-		processEvents(client, session, relDB, percentThreshold, runtime, syncer)
+		fmt.Printf("[balls] Watching mpv events (update threshold: %.1f%%)...\n", cfg.PercentThreshold)
+		processEvents(client, session, relDB, cfg.PercentThreshold, runtime, chibi)
 
 		client.Close()
 		session.Reset("", "", "")
@@ -191,21 +196,21 @@ func waitForMPV(runtime *watcherRuntime, waiting *waitingLogger) *ipc.Client {
 }
 
 // processEvents reads from the mpv event channel until it closes.
-func processEvents(client *ipc.Client, session *state.Session, relDB *db.DB, percentThreshold float64, runtime *watcherRuntime, syncer *syncManager) {
+func processEvents(client *ipc.Client, session *state.Session, relDB *db.DB, percentThreshold float64, runtime *watcherRuntime, chibi *tracker.Client) {
 	events := client.Listen()
 
 	for ev := range events {
 		switch ev.Name {
 		case "filename":
-			handleFilenameChange(ev, session, relDB, runtime)
+			handleFilenameChange(ev, session, relDB, runtime, chibi)
 		case "percent-pos":
-			handlePercentPos(ev, session, percentThreshold, runtime, syncer)
+			handlePercentPos(ev, session, percentThreshold, runtime, chibi)
 		}
 	}
 }
 
 // handleFilenameChange fires when mpv loads a new file.
-func handleFilenameChange(ev ipc.MPVEvent, session *state.Session, relDB *db.DB, runtime *watcherRuntime) {
+func handleFilenameChange(ev ipc.MPVEvent, session *state.Session, relDB *db.DB, runtime *watcherRuntime, chibi *tracker.Client) {
 	filename, ok := ev.Data.(string)
 	if !ok || filename == "" {
 		return
@@ -235,17 +240,9 @@ func handleFilenameChange(ev ipc.MPVEvent, session *state.Session, relDB *db.DB,
 
 	// Resolve AniList ID in the background so we don't block the event loop.
 	go func(m *parser.EpisodeMeta) {
-		res, err := resolver.Resolve(m, relDB)
+		res, err := resolver.Resolve(m, relDB, chibi)
 		if err != nil {
 			fmt.Printf("[balls/resolver] Resolution failed: %v\n", err)
-			if isAniListOffline(err) {
-				if session.MarkPendingNetwork(filename) {
-					if statusErr := runtime.Transition(statuspkg.PhaseWatching, fmt.Sprintf("AniList is unreachable. %q will be queued if playback crosses the threshold.", m.AnimeTitle), nil); statusErr != nil {
-						fmt.Printf("[balls/status] Write error: %v\n", statusErr)
-					}
-				}
-				return
-			}
 			if session.MarkTerminalError(filename) {
 				if statusErr := runtime.Transition(statuspkg.PhaseError, fmt.Sprintf("Could not resolve AniList entry for %q.", m.AnimeTitle), err); statusErr != nil {
 					fmt.Printf("[balls/status] Write error: %v\n", statusErr)
@@ -262,8 +259,12 @@ func handleFilenameChange(ev ipc.MPVEvent, session *state.Session, relDB *db.DB,
 	}(meta)
 }
 
+type progressUpdater interface {
+	UpdateProgress(anilistID, episode string) (tracker.UpdateResult, error)
+}
+
 // handlePercentPos fires on every seek/tick update from mpv.
-func handlePercentPos(ev ipc.MPVEvent, session *state.Session, percentThreshold float64, runtime *watcherRuntime, syncer *syncManager) {
+func handlePercentPos(ev ipc.MPVEvent, session *state.Session, percentThreshold float64, runtime *watcherRuntime, chibi progressUpdater) {
 	pct, ok := ev.Data.(float64)
 	if !ok {
 		return
@@ -272,18 +273,18 @@ func handlePercentPos(ev ipc.MPVEvent, session *state.Session, percentThreshold 
 
 	snap := session.Snapshot()
 
-	if snap.DeliveryState == state.DeliveryStateQueued || snap.DeliveryState == state.DeliveryStateUpdated || snap.DeliveryState == state.DeliveryStateTerminalError {
+	if snap.DeliveryState == state.DeliveryStateStaged || snap.DeliveryState == state.DeliveryStateUpdated || snap.DeliveryState == state.DeliveryStateTerminalError {
 		return
 	}
 	if pct < percentThreshold {
 		return
 	}
-	if snap.AniListID == "" && snap.DeliveryState != state.DeliveryStatePendingNetwork {
+	if snap.AniListID == "" {
 		return
 	}
 
 	fmt.Printf("[balls] %.1f%% reached (%.1f%%) — syncing AniList...\n", percentThreshold, pct)
-	queued, err := syncer.HandleThreshold(snap)
+	result, err := chibi.UpdateProgress(snap.AniListID, snap.Episode)
 	if err != nil {
 		fmt.Printf("[balls/tracker] Update error: %v\n", err)
 		session.MarkTerminalError(snap.CurrentFile)
@@ -292,9 +293,26 @@ func handlePercentPos(ev ipc.MPVEvent, session *state.Session, percentThreshold 
 		}
 		return
 	}
-	if queued {
-		if session.MarkQueued(snap.CurrentFile) {
-			markQueuedStatus(runtime, snap.AnimeTitle)
+
+	if !result.Pushed {
+		session.MarkStaged()
+		message := fmt.Sprintf("Progress staged in Chibi for %q. Run chibi push or sync to publish.", snap.AnimeTitle)
+		var statusErr error
+		switch {
+		case result.SkippedPush:
+			message = fmt.Sprintf("Progress staged in Chibi for %q; Chibi already has pending changes. Run chibi push or sync.", snap.AnimeTitle)
+			fmt.Printf("[balls/tracker] %s\n", message)
+			statusErr = runtime.Transition(statuspkg.PhaseStaged, message, nil)
+		case result.PushErr != nil:
+			message = fmt.Sprintf("Progress staged in Chibi for %q, but automatic push did not complete. Run chibi push or sync.", snap.AnimeTitle)
+			fmt.Printf("[balls/tracker] %s (%v)\n", message, result.PushErr)
+			statusErr = runtime.Transition(statuspkg.PhaseStaged, message, result.PushErr)
+		default:
+			fmt.Printf("[balls/tracker] %s\n", message)
+			statusErr = runtime.Transition(statuspkg.PhaseStaged, message, nil)
+		}
+		if statusErr != nil {
+			fmt.Printf("[balls/status] Write error: %v\n", statusErr)
 		}
 		return
 	}
@@ -331,9 +349,9 @@ func runStatus() error {
 	return nil
 }
 
-// runTest is a dry-run that parses the filename and runs the full resolution
-// flow without touching AniList.
-func runTest(filename string) error {
+// runTest is a dry-run that parses the filename and resolves against the local
+// Chibi snapshot without staging or pushing an update.
+func runTest(filename string, cfg *config.Config) error {
 	fmt.Printf("[balls test] Filename: %s\n", filename)
 
 	meta, err := parser.Parse(filename)
@@ -347,6 +365,13 @@ func runTest(filename string) error {
 	}
 	fmt.Printf("[balls test] Episode : %s\n", meta.EpisodeNumber)
 
+	chibi := tracker.New(cfg.ChibiPath)
+	version, err := chibi.CheckVersion()
+	if err != nil {
+		return fmt.Errorf("[balls test] %w", err)
+	}
+	fmt.Printf("[balls test] Chibi   : %s (%s)\n", version.Raw, version.BinaryPath)
+
 	relDB, err := db.Load()
 	if err != nil {
 		return fmt.Errorf("[balls test] failed to load relations DB: %w", err)
@@ -354,7 +379,7 @@ func runTest(filename string) error {
 	fmt.Printf("[balls test] DB path : %s\n", relDB.Path())
 
 	fmt.Println("[balls test] Resolving against eligible AniList entries...")
-	res, err := resolver.Resolve(meta, relDB)
+	res, err := resolver.Resolve(meta, relDB, chibi)
 	if err != nil {
 		return fmt.Errorf("[balls test] resolution error: %w", err)
 	}
@@ -364,6 +389,35 @@ func runTest(filename string) error {
 	fmt.Printf("[balls test] Source    : %s\n", res.Source)
 	fmt.Println("[balls test] Dry-run complete — AniList NOT updated.")
 	return nil
+}
+
+func refreshChibiOnStartup(chibi *tracker.Client) {
+	auth, err := chibi.AuthStatus()
+	if err != nil {
+		fmt.Printf("[balls/chibi] Could not check authentication: %v\n", err)
+		return
+	}
+	if !auth.Authenticated {
+		fmt.Println("[balls/chibi] Chibi is not authenticated; updates will be staged until `chibi auth login` and push.")
+		return
+	}
+
+	status, err := chibi.Status()
+	if err != nil {
+		fmt.Printf("[balls/chibi] Could not inspect Chibi state: %v\n", err)
+		return
+	}
+	if status.PendingChanges > 0 {
+		fmt.Printf("[balls/chibi] Chibi has %d pending change(s); skipping startup pull.\n", status.PendingChanges)
+		return
+	}
+
+	pulled, err := chibi.Pull()
+	if err != nil {
+		fmt.Printf("[balls/chibi] Startup pull failed: %v\n", err)
+		return
+	}
+	fmt.Printf("[balls/chibi] Pulled Chibi snapshot for %s (%d anime, %d manga).\n", pulled.User, pulled.AnimeCount, pulled.MangaCount)
 }
 
 func runServiceCommand(args []string) error {
@@ -426,7 +480,8 @@ Usage:
 
 Configuration:
   A config.json file will be automatically created next to relations.json on first start.
-  Edit config.json to change the playback percentage required to update.
-  Offline sync events are persisted to outbox.json and replayed automatically.
-  percent_threshold must be greater than 0 and at most 100.`)
+  Edit config.json to change percent_threshold (greater than 0, at most 100).
+  Set the optional chibi_path to use a specific Chibi v2 executable instead of PATH.
+  Updates are staged in Chibi and pushed immediately when Chibi has no other pending changes.
+  If a push does not complete, run 'chibi push' or 'chibi sync' to publish the staged update.`)
 }

@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"errors"
 	"testing"
 
 	"balls/pkg/db"
@@ -146,5 +147,105 @@ func TestMatchEligibleEntriesRejectsUnrelatedTitle(t *testing.T) {
 	got := matchEligibleEntries(meta, entries)
 	if got != nil {
 		t.Fatalf("matchEligibleEntries() = %+v, want nil", got)
+	}
+}
+
+type fakeTracker struct {
+	entries   []tracker.ListEntry
+	titles    map[string]tracker.Titles
+	lookupIDs []string
+	listErr   error
+	lookupErr error
+}
+
+func (f *fakeTracker) List() ([]tracker.ListEntry, error) {
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	return f.entries, nil
+}
+
+func (f *fakeTracker) LookupTitles(ids []string) (map[string]tracker.Titles, error) {
+	f.lookupIDs = append(f.lookupIDs, ids...)
+	if f.lookupErr != nil {
+		return nil, f.lookupErr
+	}
+	return f.titles, nil
+}
+
+func TestResolveEnrichesTitlesAfterPrimaryTitleMiss(t *testing.T) {
+	meta := &parser.EpisodeMeta{AnimeTitle: "Shingeki no Kyojin"}
+	relDB := &db.DB{Relations: make(map[string]db.Relation)}
+	client := &fakeTracker{
+		entries: []tracker.ListEntry{
+			{
+				ID:     "16498",
+				Status: "CURRENT",
+				Title:  "Attack on Titan",
+				Titles: tracker.Titles{English: "Attack on Titan"},
+			},
+		},
+		titles: map[string]tracker.Titles{
+			"16498": {
+				Romaji:  "Shingeki no Kyojin",
+				English: "Attack on Titan",
+			},
+		},
+	}
+
+	got, err := Resolve(meta, relDB, client)
+	if err != nil {
+		t.Fatalf("Resolve() error = %v", err)
+	}
+	if got.AniListID != "16498" || got.Title != "Attack on Titan" {
+		t.Fatalf("Resolve() = %+v, want enriched match", got)
+	}
+	if len(client.lookupIDs) != 1 || client.lookupIDs[0] != "16498" {
+		t.Fatalf("LookupTitles IDs = %v, want [16498]", client.lookupIDs)
+	}
+	rel, ok := relDB.Lookup(cacheKey(meta))
+	if !ok || rel.AniListID != "16498" {
+		t.Fatalf("relation cache = %+v, ok = %v, want 16498", rel, ok)
+	}
+}
+
+func TestResolveSkipsTitleLookupWhenPrimaryMatches(t *testing.T) {
+	meta := &parser.EpisodeMeta{AnimeTitle: "Cowboy Bebop"}
+	relDB := &db.DB{Relations: make(map[string]db.Relation)}
+	client := &fakeTracker{
+		entries: []tracker.ListEntry{
+			{
+				ID:     "1",
+				Status: "CURRENT",
+				Title:  "Cowboy Bebop",
+				Titles: tracker.Titles{English: "Cowboy Bebop"},
+			},
+		},
+	}
+
+	got, err := Resolve(meta, relDB, client)
+	if err != nil {
+		t.Fatalf("Resolve() error = %v", err)
+	}
+	if got.AniListID != "1" {
+		t.Fatalf("AniListID = %q, want 1", got.AniListID)
+	}
+	if len(client.lookupIDs) != 0 {
+		t.Fatalf("LookupTitles IDs = %v, want no lookup", client.lookupIDs)
+	}
+}
+
+func TestResolveReportsTitleLookupFailure(t *testing.T) {
+	meta := &parser.EpisodeMeta{AnimeTitle: "Unknown Show"}
+	relDB := &db.DB{Relations: make(map[string]db.Relation)}
+	client := &fakeTracker{
+		entries: []tracker.ListEntry{
+			{ID: "1", Status: "CURRENT", Title: "Cowboy Bebop", Titles: tracker.Titles{English: "Cowboy Bebop"}},
+		},
+		lookupErr: errors.New("offline"),
+	}
+
+	if _, err := Resolve(meta, relDB, client); err == nil {
+		t.Fatal("Resolve() error = nil, want lookup failure")
 	}
 }

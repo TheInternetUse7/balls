@@ -13,11 +13,10 @@ import (
 type DeliveryState string
 
 const (
-	DeliveryStateReady          DeliveryState = "ready"
-	DeliveryStatePendingNetwork DeliveryState = "pending_network"
-	DeliveryStateQueued         DeliveryState = "queued"
-	DeliveryStateUpdated        DeliveryState = "updated"
-	DeliveryStateTerminalError  DeliveryState = "terminal_error"
+	DeliveryStateReady         DeliveryState = "ready"
+	DeliveryStateStaged        DeliveryState = "staged"
+	DeliveryStateUpdated       DeliveryState = "updated"
+	DeliveryStateTerminalError DeliveryState = "terminal_error"
 )
 
 // Session holds all mutable state for the currently playing episode.
@@ -64,7 +63,7 @@ func (s *Session) Reset(filename, title, episode string) {
 }
 
 // ResetWithMeta clears the session for a new file while retaining the parsed
-// metadata needed to defer resolution and delivery when offline.
+// metadata needed for resolution.
 func (s *Session) ResetWithMeta(filename string, meta *parser.EpisodeMeta) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -94,26 +93,12 @@ func (s *Session) SetResolved(filename, anilistID, episode, source string) bool 
 	return true
 }
 
-// MarkPendingNetwork records that delivery must wait for a later retry.
-func (s *Session) MarkPendingNetwork(filename string) bool {
+// MarkStaged records that the update was staged locally in Chibi and prevents
+// this file from triggering another update in the same session.
+func (s *Session) MarkStaged() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.CurrentFile != filename {
-		return false
-	}
-	s.DeliveryState = DeliveryStatePendingNetwork
-	return true
-}
-
-// MarkQueued records that the current file has already been queued.
-func (s *Session) MarkQueued(filename string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.CurrentFile != filename {
-		return false
-	}
-	s.DeliveryState = DeliveryStateQueued
-	return true
+	s.DeliveryState = DeliveryStateStaged
 }
 
 // MarkTerminalError records that the current file hit a non-retryable error.

@@ -26,6 +26,7 @@ const (
 	PhaseWatching      Phase = "watching"
 	PhaseResolving     Phase = "resolving"
 	PhaseReady         Phase = "ready"
+	PhaseStaged        Phase = "staged"
 	PhaseUpdated       Phase = "updated"
 	PhaseError         Phase = "error"
 )
@@ -44,11 +45,6 @@ type Snapshot struct {
 	AniListID        string    `json:"anilist_id"`
 	Source           string    `json:"source"`
 	LastError        string    `json:"last_error"`
-	PendingUpdates   int       `json:"pending_updates"`
-	FailedUpdates    int       `json:"failed_updates"`
-	LastSyncAttempt  time.Time `json:"last_sync_attempt,omitempty"`
-	NextSyncAt       time.Time `json:"next_sync_at,omitempty"`
-	LastSyncError    string    `json:"last_sync_error,omitempty"`
 }
 
 // Store reads and writes status.json.

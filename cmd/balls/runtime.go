@@ -7,7 +7,6 @@ import (
 	"sync"
 	"time"
 
-	"balls/pkg/outbox"
 	"balls/pkg/state"
 	statuspkg "balls/pkg/status"
 )
@@ -20,7 +19,6 @@ const (
 type watcherRuntime struct {
 	mu               sync.Mutex
 	store            *statuspkg.Store
-	outboxStore      *outbox.Store
 	session          *state.Session
 	phase            statuspkg.Phase
 	message          string
@@ -31,21 +29,20 @@ type watcherRuntime struct {
 	stopOnce         sync.Once
 }
 
-func newWatcherRuntime(session *state.Session, outboxStore *outbox.Store, percentThreshold float64) (*watcherRuntime, error) {
+func newWatcherRuntime(session *state.Session, percentThreshold float64) (*watcherRuntime, error) {
 	store, err := statuspkg.NewStore()
 	if err != nil {
 		return nil, err
 	}
-	return newWatcherRuntimeWithStore(session, store, outboxStore, percentThreshold, time.Now), nil
+	return newWatcherRuntimeWithStore(session, store, percentThreshold, time.Now), nil
 }
 
-func newWatcherRuntimeWithStore(session *state.Session, store *statuspkg.Store, outboxStore *outbox.Store, percentThreshold float64, now func() time.Time) *watcherRuntime {
+func newWatcherRuntimeWithStore(session *state.Session, store *statuspkg.Store, percentThreshold float64, now func() time.Time) *watcherRuntime {
 	if now == nil {
 		now = time.Now
 	}
 	return &watcherRuntime{
 		store:            store,
-		outboxStore:      outboxStore,
 		session:          session,
 		phase:            statuspkg.PhaseStarting,
 		message:          "Starting watcher.",
@@ -118,10 +115,6 @@ func (w *watcherRuntime) persist() error {
 
 func (w *watcherRuntime) snapshot() statuspkg.Snapshot {
 	sessionSnap := w.session.Snapshot()
-	outboxSnap := outbox.Snapshot{}
-	if w.outboxStore != nil {
-		outboxSnap = w.outboxStore.Snapshot()
-	}
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -139,11 +132,6 @@ func (w *watcherRuntime) snapshot() statuspkg.Snapshot {
 		AniListID:        sessionSnap.AniListID,
 		Source:           sessionSnap.Source,
 		LastError:        w.lastError,
-		PendingUpdates:   outboxSnap.PendingUpdates,
-		FailedUpdates:    outboxSnap.FailedUpdates,
-		LastSyncAttempt:  outboxSnap.LastSyncAttempt,
-		NextSyncAt:       outboxSnap.NextSyncAt,
-		LastSyncError:    outboxSnap.LastSyncError,
 	}
 }
 
@@ -228,26 +216,6 @@ func renderSnapshotStatus(snap *statuspkg.Snapshot, now time.Time) string {
 	}
 	if snap.LastError != "" {
 		fmt.Fprintf(&b, "        Error    : %s\n", snap.LastError)
-	}
-	if snap.PendingUpdates > 0 || snap.FailedUpdates > 0 {
-		fmt.Fprintf(&b, "        Sync     : %d pending, %d failed\n", snap.PendingUpdates, snap.FailedUpdates)
-	}
-	if !snap.LastSyncAttempt.IsZero() {
-		syncAge := now.Sub(snap.LastSyncAttempt).Round(time.Second)
-		if syncAge < 0 {
-			syncAge = 0
-		}
-		fmt.Fprintf(&b, "        Last Sync: %s\n", humanAgeAgo(syncAge))
-	}
-	if !snap.NextSyncAt.IsZero() {
-		until := snap.NextSyncAt.Sub(now).Round(time.Second)
-		if until < 0 {
-			until = 0
-		}
-		fmt.Fprintf(&b, "        Next Sync: %s\n", humanAge(until))
-	}
-	if snap.LastSyncError != "" {
-		fmt.Fprintf(&b, "        Sync Err : %s\n", snap.LastSyncError)
 	}
 	return b.String()
 }

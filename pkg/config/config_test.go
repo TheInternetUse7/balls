@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -67,5 +68,39 @@ func TestLoadRejectsInvalidThreshold(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "percent_threshold") {
 		t.Fatalf("Load() error = %v, want percent_threshold validation message", err)
+	}
+}
+
+func TestLoadReadsOptionalChibiPath(t *testing.T) {
+	configureTestEnv(t)
+
+	dir, err := Dir()
+	if err != nil {
+		t.Fatalf("Dir() error = %v", err)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("MkdirAll() error = %v", err)
+	}
+	want := filepath.Join(t.TempDir(), "chibi", "chibi.exe")
+	data, err := json.MarshalIndent(map[string]any{
+		"percent_threshold": 90,
+		"chibi_path":        "  " + want + "  ",
+	}, "", "  ")
+	if err != nil {
+		t.Fatalf("MarshalIndent() error = %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), data, 0o644); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.PercentThreshold != 90 {
+		t.Fatalf("PercentThreshold = %v, want 90", cfg.PercentThreshold)
+	}
+	if cfg.ChibiPath != want {
+		t.Fatalf("ChibiPath = %q, want %q", cfg.ChibiPath, want)
 	}
 }

@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"balls/pkg/outbox"
 	"balls/pkg/state"
 	statuspkg "balls/pkg/status"
 )
@@ -16,11 +15,7 @@ func TestWatcherRuntimeWritesWaitingSnapshot(t *testing.T) {
 	session := &state.Session{}
 	now := time.Date(2026, 3, 25, 10, 0, 0, 0, time.UTC)
 	store := statuspkg.NewStoreAt(filepath.Join(t.TempDir(), "status.json"))
-	outboxStore, err := outbox.LoadAt(filepath.Join(t.TempDir(), "outbox.json"))
-	if err != nil {
-		t.Fatalf("LoadAt(outbox) error = %v", err)
-	}
-	runtime := newWatcherRuntimeWithStore(session, store, outboxStore, 85.0, func() time.Time { return now })
+	runtime := newWatcherRuntimeWithStore(session, store, 85.0, func() time.Time { return now })
 
 	if err := runtime.Start(); err != nil {
 		t.Fatalf("Start() error = %v", err)
@@ -51,11 +46,7 @@ func TestWatcherRuntimePersistsResolvedAndUpdatedState(t *testing.T) {
 	session := &state.Session{}
 	now := time.Date(2026, 3, 25, 10, 0, 0, 0, time.UTC)
 	store := statuspkg.NewStoreAt(filepath.Join(t.TempDir(), "status.json"))
-	outboxStore, err := outbox.LoadAt(filepath.Join(t.TempDir(), "outbox.json"))
-	if err != nil {
-		t.Fatalf("LoadAt(outbox) error = %v", err)
-	}
-	runtime := newWatcherRuntimeWithStore(session, store, outboxStore, 85.0, func() time.Time { return now })
+	runtime := newWatcherRuntimeWithStore(session, store, 85.0, func() time.Time { return now })
 
 	if err := runtime.Start(); err != nil {
 		t.Fatalf("Start() error = %v", err)
@@ -98,11 +89,7 @@ func TestWatcherRuntimePersistsResolvingAndErrorState(t *testing.T) {
 	session := &state.Session{}
 	now := time.Date(2026, 3, 25, 10, 0, 0, 0, time.UTC)
 	store := statuspkg.NewStoreAt(filepath.Join(t.TempDir(), "status.json"))
-	outboxStore, err := outbox.LoadAt(filepath.Join(t.TempDir(), "outbox.json"))
-	if err != nil {
-		t.Fatalf("LoadAt(outbox) error = %v", err)
-	}
-	runtime := newWatcherRuntimeWithStore(session, store, outboxStore, 85.0, func() time.Time { return now })
+	runtime := newWatcherRuntimeWithStore(session, store, 85.0, func() time.Time { return now })
 
 	if err := runtime.Start(); err != nil {
 		t.Fatalf("Start() error = %v", err)
@@ -175,11 +162,6 @@ func TestRenderStatusOutputs(t *testing.T) {
 		PercentThreshold: 85.0,
 		AniListID:        "1",
 		Source:           "cache",
-		PendingUpdates:   2,
-		FailedUpdates:    1,
-		LastSyncAttempt:  now.Add(-3 * time.Second),
-		NextSyncAt:       now.Add(27 * time.Second),
-		LastSyncError:    "offline",
 	}
 	freshOut := renderSnapshotStatus(fresh, now)
 	if !strings.Contains(freshOut, "[balls] status: ready") || !strings.Contains(freshOut, "AniList  : ID 1 via cache") {
@@ -188,8 +170,8 @@ func TestRenderStatusOutputs(t *testing.T) {
 	if !strings.Contains(freshOut, "Updated  : 5s ago") {
 		t.Fatalf("fresh status output missing updated age:\n%s", freshOut)
 	}
-	if !strings.Contains(freshOut, "Sync     : 2 pending, 1 failed") || !strings.Contains(freshOut, "Sync Err : offline") {
-		t.Fatalf("fresh status output missing sync fields:\n%s", freshOut)
+	if strings.Contains(freshOut, "Sync") {
+		t.Fatalf("fresh status output should not contain removed sync fields:\n%s", freshOut)
 	}
 
 	waiting := &statuspkg.Snapshot{

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
 
 const DefaultPercentThreshold = 85.0
@@ -14,6 +15,7 @@ const DefaultPercentThreshold = 85.0
 // Config represents the persistent settings stored in config.json.
 type Config struct {
 	PercentThreshold float64 `json:"percent_threshold"`
+	ChibiPath        string  `json:"chibi_path,omitempty"`
 }
 
 // Dir returns the platform-appropriate configuration directory for BALLS.
@@ -81,6 +83,7 @@ func Load() (*Config, error) {
 }
 
 func validate(cfg *Config) error {
+	cfg.ChibiPath = strings.TrimSpace(cfg.ChibiPath)
 	if math.IsNaN(cfg.PercentThreshold) || math.IsInf(cfg.PercentThreshold, 0) {
 		return fmt.Errorf("percent_threshold must be a finite number")
 	}
