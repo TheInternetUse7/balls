@@ -22,7 +22,7 @@ A lightweight Go daemon that watches [mpv](https://mpv.io/) via its IPC socket a
 | ------------------------------------------------------- | -------------------------------------------------------------- |
 | [mpv](https://mpv.io/)                                  | Media player (requires `input-ipc-server` configured)          |
 | [chibi v2](https://github.com/CosmicPredator/chibi-cli) | AniList CLI — **v2.x required**; must be authenticated to push |
-| Go ≥ 1.21                                               | Only needed to build from source                               |
+| Go ≥ 1.26.1                                             | Only needed to build from source                               |
 
 ### Chibi v2 setup and migration
 
@@ -65,6 +65,27 @@ input-ipc-server=/tmp/mpvsocket
 
 ## Installation
 
+### Download a release
+
+Prebuilt binaries are published on [GitHub Releases](https://github.com/TheInternetUse7/balls/releases):
+
+| OS      | Architectures    | Archive              |
+| ------- | ---------------- | -------------------- |
+| Windows | `amd64`, `arm64` | `.zip` (`balls.exe`) |
+| Linux   | `amd64`, `arm64` | `.tar.gz` (`balls`)  |
+
+Each release includes `balls_<tag>_checksums.txt` for verifying downloads. Example on Linux:
+
+```sh
+tar -xzf balls_v0.1.0_linux_amd64.tar.gz
+cd balls_v0.1.0_linux_amd64
+./balls --version
+```
+
+Release versions come from the Git tag used to build the release; `balls --version` prints the embedded tag.
+
+### Build from source
+
 ```sh
 git clone https://github.com/TheInternetUse7/balls
 cd balls
@@ -76,6 +97,7 @@ copy balls.exe $env:LOCALAPPDATA\Microsoft\WindowsApps\
 
 # Or the recommended Go way (Universal):
 go install ./cmd/balls
+
 ```
 
 ---
@@ -88,6 +110,7 @@ balls status             Show the live watcher snapshot via local IPC
 balls test <filename>    Dry-run: parse + resolve against Chibi's local snapshot
 balls service <action>   Manage the background integration
                          Actions: install | uninstall | start | stop | restart | status
+balls --version          Print the BALLS version
 
 Configuration:
   A config.json file is created in the BALLS config directory on first run.

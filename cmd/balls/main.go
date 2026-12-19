@@ -25,10 +25,29 @@ import (
 	"balls/pkg/tracker"
 )
 
+// version is set at build time from the Git release tag via -ldflags.
+var version = "dev"
+
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
+	}
+}
+
+func versionLine() string {
+	return "balls " + version
+}
+
+func isVersionRequest(args []string) bool {
+	if len(args) != 1 {
+		return false
+	}
+	switch args[0] {
+	case "version", "--version", "-v":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -38,6 +57,11 @@ type command struct {
 }
 
 func run(args []string) error {
+	if isVersionRequest(args) {
+		fmt.Println(versionLine())
+		return nil
+	}
+
 	cmd, err := parseCommand(args)
 	if err != nil {
 		printUsage()
@@ -104,13 +128,14 @@ func runStart(cfg *config.Config) error {
 	}()
 
 	chibi := tracker.New(cfg.ChibiPath)
-	version, err := chibi.CheckVersion()
+	chibiVersion, err := chibi.CheckVersion()
 	if err != nil {
 		return fmt.Errorf("[balls] %w", err)
 	}
 
 	fmt.Println("[balls] Starting watcher - waiting for mpv...")
-	fmt.Printf("[balls] Chibi    : %s (%s)\n", version.Raw, version.BinaryPath)
+	fmt.Printf("[balls] Version  : %s\n", version)
+	fmt.Printf("[balls] Chibi    : %s (%s)\n", chibiVersion.Raw, chibiVersion.BinaryPath)
 
 	relDB, err := db.Load()
 	if err != nil {
@@ -332,11 +357,11 @@ func runTest(filename string, cfg *config.Config) error {
 	fmt.Printf("[balls test] Episode : %s\n", meta.EpisodeNumber)
 
 	chibi := tracker.New(cfg.ChibiPath)
-	version, err := chibi.CheckVersion()
+	chibiVersion, err := chibi.CheckVersion()
 	if err != nil {
 		return fmt.Errorf("[balls test] %w", err)
 	}
-	fmt.Printf("[balls test] Chibi   : %s (%s)\n", version.Raw, version.BinaryPath)
+	fmt.Printf("[balls test] Chibi   : %s (%s)\n", chibiVersion.Raw, chibiVersion.BinaryPath)
 
 	relDB, err := db.Load()
 	if err != nil {
@@ -443,6 +468,7 @@ Usage:
   balls test <filename>    Dry-run: parse filename and resolve AniList ID
   balls service <action>   Manage the background integration
                            Actions: install | uninstall | start | stop | restart | status
+  balls --version          Print the BALLS version
 
 Configuration:
   A config.json file will be automatically created next to relations.json on first start.

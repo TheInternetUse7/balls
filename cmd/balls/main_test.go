@@ -60,6 +60,24 @@ func TestParseCommandRoutesForegroundAndServiceCommands(t *testing.T) {
 	}
 }
 
+func TestVersionRequestAndLine(t *testing.T) {
+	for _, arg := range []string{"version", "--version", "-v"} {
+		if !isVersionRequest([]string{arg}) {
+			t.Fatalf("isVersionRequest([%q]) = false, want true", arg)
+		}
+	}
+	if isVersionRequest([]string{"--version", "extra"}) {
+		t.Fatal("isVersionRequest with extra argument = true, want false")
+	}
+
+	original := version
+	version = "v1.2.3"
+	defer func() { version = original }()
+	if got := versionLine(); got != "balls v1.2.3" {
+		t.Fatalf("versionLine() = %q, want %q", got, "balls v1.2.3")
+	}
+}
+
 func TestParseCommandRejectsMissingSubcommandArgs(t *testing.T) {
 	for _, args := range [][]string{{}, {"test"}, {"service"}} {
 		if _, err := parseCommand(args); err == nil {

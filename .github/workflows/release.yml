@@ -1,0 +1,165 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Validate version tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Tag $TAG is not a valid release version (expected vMAJOR.MINOR.PATCH[-prerelease])" >&2
+            exit 1
+          fi
+      - name: Verify tag commit is on master
+        run: |
+          git fetch --no-tags origin +refs/heads/master:refs/remotes/origin/master
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/master; then
+            echo "Release tag must point to a commit reachable from origin/master" >&2
+            exit 1
+          fi
+
+  test:
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Test
+        run: go test ./...
+      - name: Vet
+        run: go vet ./...
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: windows
+            goarch: amd64
+            archive: zip
+          - goos: windows
+            goarch: arm64
+            archive: zip
+          - goos: linux
+            goarch: amd64
+            archive: tar.gz
+          - goos: linux
+            goarch: arm64
+            archive: tar.gz
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build and package
+        shell: bash
+        env:
+          ARCHIVE: ${{ matrix.archive }}
+          CGO_ENABLED: "0"
+          GOARCH: ${{ matrix.goarch }}
+          GOOS: ${{ matrix.goos }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          NAME="balls_${TAG}_${GOOS}_${GOARCH}"
+          STAGE="dist/${NAME}"
+          BIN="balls"
+          if [ "$GOOS" = "windows" ]; then
+            BIN="balls.exe"
+          fi
+          mkdir -p "$STAGE"
+          go build -trimpath -buildvcs=true \
+            -ldflags "-s -w -X main.version=${TAG}" \
+            -o "$STAGE/${BIN}" ./cmd/balls
+          cp README.md "$STAGE/README.md"
+          case "$ARCHIVE" in
+            zip)
+              (cd dist && zip -qr "${NAME}.zip" "${NAME}")
+              ;;
+            tar.gz)
+              tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+              ;;
+            *)
+              echo "Unsupported archive type: $ARCHIVE" >&2
+              exit 1
+              ;;
+          esac
+          rm -rf "$STAGE"
+          ls -l "dist/${NAME}.${ARCHIVE}"
+      - name: Upload release archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: balls-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/balls_${{ github.ref_name }}_${{ matrix.goos }}_${{ matrix.goarch }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: balls-*
+          path: dist
+          merge-multiple: true
+      - name: Generate checksums
+        working-directory: dist
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(balls_*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No release assets found" >&2
+            exit 1
+          fi
+          sha256sum "${files[@]}" > "balls_${TAG}_checksums.txt"
+          cat "balls_${TAG}_checksums.txt"
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v3
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            dist/balls_${{ github.ref_name }}_windows_amd64.zip
+            dist/balls_${{ github.ref_name }}_windows_arm64.zip
+            dist/balls_${{ github.ref_name }}_linux_amd64.tar.gz
+            dist/balls_${{ github.ref_name }}_linux_arm64.tar.gz
+            dist/balls_${{ github.ref_name }}_checksums.txt

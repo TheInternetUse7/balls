@@ -7,9 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"runtime"
-
-	"github.com/Microsoft/go-winio"
 )
 
 // MPVEvent represents an incoming event from mpv.
@@ -31,26 +28,9 @@ type Client struct {
 	conn net.Conn
 }
 
-// socketPath returns the platform-correct mpv socket path.
-func socketPath() string {
-	if runtime.GOOS == "windows" {
-		return `\\.\pipe\mpvsocket`
-	}
-	return "/tmp/mpvsocket"
-}
-
 // Connect dials the mpv IPC socket once and returns an active client on success.
 func Connect() (*Client, error) {
-	path := socketPath()
-
-	var conn net.Conn
-	var err error
-
-	if runtime.GOOS == "windows" {
-		conn, err = winio.DialPipe(path, nil)
-	} else {
-		conn, err = net.Dial("unix", path)
-	}
+	conn, err := dialMPV()
 	if err != nil {
 		return nil, err
 	}
